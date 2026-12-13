@@ -6,9 +6,10 @@ namespace TourismOverhaul.Components
     /// <summary>
     /// The over-built shop recovery's progress, held on a singleton so it survives a reload.
     ///
-    /// Its presence is what says this city's recovery has been decided: it is created when a city
-    /// loads over-built, and kept with <see cref="m_Finished"/> set once the ramp ends, so a
-    /// recovery runs at most once per city. See ShopRecoverySystem.
+    /// Up to 2.2.1 it was created when a city loaded over-built, and kept with
+    /// <see cref="m_Finished"/> set once the ramp ended, so a recovery ran at most once per city.
+    /// Nothing creates it any more; it stays registered so saves that hold one still load, and a
+    /// recovery in progress in such a save runs to its end. See ShopRecoverySystem.
     /// </summary>
     public struct ShopRecoveryData : IComponentData, ISerializable
     {

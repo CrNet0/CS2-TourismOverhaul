@@ -4,6 +4,8 @@ using Game.Citizens;
 using Game.Common;
 using Game.Economy;
 using Game.Tools;
+using Unity.Burst;
+using Unity.Burst.Intrinsics;
 using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
@@ -42,6 +44,10 @@ namespace TourismOverhaul.Systems
     /// with money and no pending need periodically acquires one, and the native machinery takes it
     /// from there — GoShopping, ResourceBuyer, pathfinding, the till at the other end. Nothing
     /// about the purchase itself is reimplemented.
+    ///
+    /// The roll is a Burst job over the tourist households, scheduled behind the game's own
+    /// writers of what it reads. Up to 2.2.1 it was a main-thread chunk walk that first waited for
+    /// five of them to finish.
     /// </summary>
     public partial class TouristShoppingSystem : GameSystemBase
     {
@@ -70,18 +76,19 @@ namespace TourismOverhaul.Systems
         private EntityQuery m_TouristQuery;
         private EndFrameBarrier m_EndFrameBarrier;
 
+        /// <summary>The resources a visitor might buy. Built once: the resource list never changes.</summary>
+        private NativeArray<Resource> m_Basket;
+
         // 262144 frames per in-game day. At 2048 this runs 128 times a day, so the per-update
         // chance below converts to a handful of shopping trips per visitor per day.
         public override int GetUpdateInterval(SystemUpdatePhase phase) => 2048;
-
-        /// <summary>Shopping trips started since load. For diagnostics.</summary>
-        public int TripsStarted { get; private set; }
 
         protected override void OnCreate()
         {
             base.OnCreate();
 
             m_EndFrameBarrier = World.GetOrCreateSystemManaged<EndFrameBarrier>();
+            m_Basket = BuildShoppingBasket(Allocator.Persistent);
 
             m_TouristQuery = GetEntityQuery(
                 ComponentType.ReadOnly<TouristHousehold>(),
@@ -93,37 +100,45 @@ namespace TourismOverhaul.Systems
                 ComponentType.Exclude<Temp>());
         }
 
+        protected override void OnDestroy()
+        {
+            // Read by the last job, which may still be running.
+            CompleteDependency();
+
+            if (m_Basket.IsCreated)
+            {
+                m_Basket.Dispose();
+            }
+
+            base.OnDestroy();
+        }
+
         protected override void OnUpdate()
         {
             TourismOverhaulSetting settings = Mod.Settings;
 
             if (settings == null || settings.TouristShoppingChance <= 0
-                || m_TouristQuery.IsEmptyIgnoreFilter)
+                || m_Basket.Length == 0 || m_TouristQuery.IsEmptyIgnoreFilter)
             {
                 return;
             }
 
-            int chance = math.clamp(settings.TouristShoppingChance, 0, 100);
-
-            NativeArray<Resource> options = BuildShoppingBasket(Allocator.Temp);
-
-            try
+            Dependency = JobChunkExtensions.ScheduleParallel(new AssignNeedsJob
             {
-                if (options.Length == 0)
-                {
-                    return;
-                }
-
-                Random random = new Random(math.max(1u, World.Time.ElapsedTime > 0
+                m_EntityType = GetEntityTypeHandle(),
+                m_NeedType = GetComponentTypeHandle<HouseholdNeed>(),
+                m_CruiseType = GetComponentTypeHandle<Components.CruisePassenger>(isReadOnly: true),
+                m_ResourceType = GetBufferTypeHandle<Game.Economy.Resources>(isReadOnly: true),
+                m_CitizenType = GetBufferTypeHandle<HouseholdCitizen>(isReadOnly: true),
+                m_Basket = m_Basket,
+                m_Chance = math.clamp(settings.TouristShoppingChance, 0, 100),
+                m_Seed = math.max(1u, World.Time.ElapsedTime > 0
                     ? (uint)(World.Time.ElapsedTime * 1000d) * 747796405u + 2891336453u
-                    : 1u));
+                    : 1u),
+                m_CommandBuffer = m_EndFrameBarrier.CreateCommandBuffer().AsParallelWriter()
+            }, m_TouristQuery, Dependency);
 
-                AssignNeeds(chance, options, ref random);
-            }
-            finally
-            {
-                options.Dispose();
-            }
+            m_EndFrameBarrier.AddJobHandleForProducer(Dependency);
         }
 
         /// <summary>
@@ -135,7 +150,7 @@ namespace TourismOverhaul.Systems
         /// </summary>
         private static NativeArray<Resource> BuildShoppingBasket(Allocator allocator)
         {
-            NativeList<Resource> basket = new NativeList<Resource>(16, allocator);
+            NativeList<Resource> basket = new NativeList<Resource>(16, Allocator.Temp);
 
             ResourceIterator iterator = ResourceIterator.GetIterator();
 
@@ -158,132 +173,111 @@ namespace TourismOverhaul.Systems
             return result;
         }
 
-        private void AssignNeeds(int chance, NativeArray<Resource> options, ref Random random)
+        [BurstCompile]
+        private struct AssignNeedsJob : IJobChunk
         {
-            // Chunk data read on the main thread is not waited for automatically. HouseholdNeed and
-            // Resources are written by the game's economy jobs, and CruiseVoyageSystem's shore-party
-            // sweep writes CruisePassenger.m_Recalled in a job, so wait for exactly those writers.
-            EntityManager.CompleteDependencyBeforeRW<HouseholdNeed>();
-            EntityManager.CompleteDependencyBeforeRO<Game.Economy.Resources>();
-            EntityManager.CompleteDependencyBeforeRO<HouseholdCitizen>();
-            EntityManager.CompleteDependencyBeforeRO<Household>();
-            EntityManager.CompleteDependencyBeforeRO<Components.CruisePassenger>();
+            [ReadOnly] public EntityTypeHandle m_EntityType;
+            public ComponentTypeHandle<HouseholdNeed> m_NeedType;
+            [ReadOnly] public ComponentTypeHandle<Components.CruisePassenger> m_CruiseType;
+            [ReadOnly] public BufferTypeHandle<Game.Economy.Resources> m_ResourceType;
+            [ReadOnly] public BufferTypeHandle<HouseholdCitizen> m_CitizenType;
+            [ReadOnly] public NativeArray<Resource> m_Basket;
+            public int m_Chance;
+            public uint m_Seed;
+            public EntityCommandBuffer.ParallelWriter m_CommandBuffer;
 
-            EntityTypeHandle entityHandle = GetEntityTypeHandle();
-            ComponentTypeHandle<HouseholdNeed> needHandle = GetComponentTypeHandle<HouseholdNeed>();
-            ComponentTypeHandle<Components.CruisePassenger> cruiseHandle =
-                GetComponentTypeHandle<Components.CruisePassenger>(isReadOnly: true);
-            ComponentTypeHandle<Household> householdHandle =
-                GetComponentTypeHandle<Household>(isReadOnly: true);
-            BufferTypeHandle<Game.Economy.Resources> resourceHandle =
-                GetBufferTypeHandle<Game.Economy.Resources>(isReadOnly: true);
-            BufferTypeHandle<HouseholdCitizen> citizenHandle =
-                GetBufferTypeHandle<HouseholdCitizen>(isReadOnly: true);
-
-            EntityCommandBuffer commandBuffer = m_EndFrameBarrier.CreateCommandBuffer();
-
-            NativeArray<ArchetypeChunk> chunks = m_TouristQuery.ToArchetypeChunkArray(Allocator.Temp);
-
-            try
+            public void Execute(in ArchetypeChunk chunk, int index, bool useMask, in v128 mask)
             {
-                for (int c = 0; c < chunks.Length; c++)
+                // One stream per chunk, so the result does not depend on how chunks are split
+                // between threads.
+                Random random = Random.CreateFromIndex(m_Seed + (uint)index);
+
+                NativeArray<Entity> entities = chunk.GetNativeArray(m_EntityType);
+                NativeArray<HouseholdNeed> needs = chunk.GetNativeArray(ref m_NeedType);
+                BufferAccessor<Game.Economy.Resources> resources = chunk.GetBufferAccessor(ref m_ResourceType);
+
+                bool hasCitizens = chunk.Has(ref m_CitizenType);
+                BufferAccessor<HouseholdCitizen> citizens =
+                    hasCitizens ? chunk.GetBufferAccessor(ref m_CitizenType) : default;
+
+                // Cruise passengers. Whole chunks of them, since they share an archetype, so
+                // this is one test per chunk rather than per household.
+                bool isCruise = chunk.Has(ref m_CruiseType);
+                NativeArray<Components.CruisePassenger> cruisePassengers =
+                    isCruise ? chunk.GetNativeArray(ref m_CruiseType) : default;
+
+                // A cruise passenger has one day ashore and no hotel room to retreat to, so
+                // they shop far more keenly than a visitor with a week and a bed. Raising the
+                // chance rather than forcing it is what keeps the mix: a household that fails
+                // the roll has no need, and CitizenBehaviorSystem then sends it to leisure
+                // instead — so the same dial produces both shopping and sightseeing.
+                int chunkChance = isCruise
+                    ? math.min(100, m_Chance * kCruiseShoppingMultiplier)
+                    : m_Chance;
+
+                for (int i = 0; i < chunk.Count; i++)
                 {
-                    ArchetypeChunk chunk = chunks[c];
-
-                    NativeArray<Entity> entities = chunk.GetNativeArray(entityHandle);
-                    NativeArray<HouseholdNeed> needs = chunk.GetNativeArray(ref needHandle);
-                    BufferAccessor<Game.Economy.Resources> resources =
-                        chunk.GetBufferAccessor(ref resourceHandle);
-
-                    bool hasCitizens = chunk.Has(ref citizenHandle);
-                    BufferAccessor<HouseholdCitizen> citizens =
-                        hasCitizens ? chunk.GetBufferAccessor(ref citizenHandle) : default;
-
-                    // Cruise passengers. Whole chunks of them, since they share an archetype, so
-                    // this is one test per chunk rather than per household.
-                    bool isCruise = chunk.Has(ref cruiseHandle);
-                    NativeArray<Components.CruisePassenger> cruisePassengers =
-                        isCruise ? chunk.GetNativeArray(ref cruiseHandle) : default;
-
-                    // A cruise passenger has one day ashore and no hotel room to retreat to, so
-                    // they shop far more keenly than a visitor with a week and a bed. Raising the
-                    // chance rather than forcing it is what keeps the mix: a household that fails
-                    // the roll has no need, and CitizenBehaviorSystem then sends it to leisure
-                    // instead — so the same dial produces both shopping and sightseeing.
-                    int chunkChance = isCruise
-                        ? math.min(100, chance * kCruiseShoppingMultiplier)
-                        : chance;
-
-                    for (int i = 0; i < chunk.Count; i++)
+                    // Already shopping for something; leave it alone.
+                    if (needs[i].m_Resource != Resource.NoResource)
                     {
-                        // Already shopping for something; leave it alone.
-                        if (needs[i].m_Resource != Resource.NoResource)
-                        {
-                            continue;
-                        }
-
-                        // Recalled to the ship. Giving this household a reason to visit a shop now
-                        // would send it away from the quay, because the need is checked before
-                        // anything else — see ShorePartyJob.RecallToHarbour, which clears it for
-                        // exactly this reason.
-                        if (isCruise && cruisePassengers[i].m_Recalled != 0)
-                        {
-                            continue;
-                        }
-
-                        int occupants = hasCitizens ? citizens[i].Length : 0;
-
-                        // A household with nobody in it cannot go anywhere.
-                        if (occupants == 0)
-                        {
-                            continue;
-                        }
-
-                        int money = EconomyUtils.GetResources(Resource.Money, resources[i]);
-
-                        if (money < kMinimumShoppingMoney)
-                        {
-                            continue;
-                        }
-
-                        if (random.NextInt(100) >= chunkChance)
-                        {
-                            continue;
-                        }
-
-                        // Spend a slice of what they are carrying, scaled by party size, so a
-                        // family buys more than a lone traveller and nobody is asked to spend
-                        // money they do not have.
-                        //
-                        // The ceiling used to be 200, which a visitor with a normal wallet exceeded
-                        // eight times over — so it bound on essentially every trip and every
-                        // shopper bought the same token amount. Raising the shopping chance then
-                        // did nothing useful: more trips, each still capped at 200. Shops came to
-                        // 1% of tourist spending against 94% for leisure, and the cap was most of
-                        // the reason.
-                        //
-                        // The remaining ceiling is a sanity bound rather than a balance figure: it
-                        // stops a single trip clearing out a company's entire stock.
-                        int amount = math.clamp(money / 20 * occupants, 5, kMaxShoppingAmount);
-
-                        needs[i] = new HouseholdNeed
-                        {
-                            m_Resource = options[random.NextInt(options.Length)],
-                            m_Amount = amount
-                        };
-
-                        // Tell the ledger this household is going shopping. Catching ResourceBuyer
-                        // later is unreliable — it exists only while a purchase is outstanding, and
-                        // sampling misses most of them.
-                        commandBuffer.AddComponent<Components.ExpectsPurchase>(entities[i]);
-
-                        TripsStarted++;
+                        continue;
                     }
+
+                    // Recalled to the ship. Giving this household a reason to visit a shop now
+                    // would send it away from the quay, because the need is checked before
+                    // anything else — see ShorePartyJob.RecallToHarbour, which clears it for
+                    // exactly this reason.
+                    if (isCruise && cruisePassengers[i].m_Recalled != 0)
+                    {
+                        continue;
+                    }
+
+                    int occupants = hasCitizens ? citizens[i].Length : 0;
+
+                    // A household with nobody in it cannot go anywhere.
+                    if (occupants == 0)
+                    {
+                        continue;
+                    }
+
+                    int money = EconomyUtils.GetResources(Resource.Money, resources[i]);
+
+                    if (money < kMinimumShoppingMoney)
+                    {
+                        continue;
+                    }
+
+                    if (random.NextInt(100) >= chunkChance)
+                    {
+                        continue;
+                    }
+
+                    // Spend a slice of what they are carrying, scaled by party size, so a
+                    // family buys more than a lone traveller and nobody is asked to spend
+                    // money they do not have.
+                    //
+                    // The ceiling used to be 200, which a visitor with a normal wallet exceeded
+                    // eight times over — so it bound on essentially every trip and every
+                    // shopper bought the same token amount. Raising the shopping chance then
+                    // did nothing useful: more trips, each still capped at 200. Shops came to
+                    // 1% of tourist spending against 94% for leisure, and the cap was most of
+                    // the reason.
+                    //
+                    // The remaining ceiling is a sanity bound rather than a balance figure: it
+                    // stops a single trip clearing out a company's entire stock.
+                    int amount = math.clamp(money / 20 * occupants, 5, kMaxShoppingAmount);
+
+                    needs[i] = new HouseholdNeed
+                    {
+                        m_Resource = m_Basket[random.NextInt(m_Basket.Length)],
+                        m_Amount = amount
+                    };
+
+                    // Tell the ledger this household is going shopping. Catching ResourceBuyer
+                    // later is unreliable — it exists only while a purchase is outstanding, and
+                    // sampling misses most of them.
+                    m_CommandBuffer.AddComponent<Components.ExpectsPurchase>(index, entities[i]);
                 }
-            }
-            finally
-            {
-                chunks.Dispose();
             }
         }
     }

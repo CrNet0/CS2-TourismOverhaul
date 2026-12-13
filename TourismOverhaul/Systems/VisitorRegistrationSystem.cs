@@ -49,13 +49,28 @@ namespace TourismOverhaul.Systems
     /// exactly as SetPresentVisitor does, if the citizen is there as a visitor:
     ///   - on an attractions trip (case 1), or
     ///   - with no TravelPurpose, and its creature has arrived at that building (case 2).
-    /// A building that is the citizen's home, hotel or workplace is never counted. Because
+    /// Whenever the citizen has a body (a CurrentTransport carrying a Resident), case 1 also
+    /// requires that body to have arrived at that building. ResidentAISystem.SetTarget removes
+    /// CurrentBuilding through a command buffer that plays back after this pass, but clears
+    /// Arrived and retargets the creature at once, so a sightseer leaving in the frame of the pass
+    /// would otherwise be listed at a building it has already left, with no VisitorLeftEvent to
+    /// follow, because CurrentVisit was off when it left. A citizen with no body is inside.
+    ///
+    /// A building that is the citizen's home, hotel, temporary home (a homeless household's park)
+    /// or workplace is never counted. Because
     /// CurrentVisit is enabled, the game's own leaving paths remove the entry again, so nothing
     /// here has to track departures. LocationVisitorMismatchSystem's invariant (listed exactly
     /// while CurrentVisit is enabled and CurrentBuilding names the building) is kept.
     ///
     /// The monthly park visitor statistic (ParkVisitorCounter) counts new attraction visits; a
     /// re-listed visitor (case 2) is not counted twice.
+    ///
+    /// SIGHTSEERS WHERE THERE IS NO LIST
+    ///
+    /// Plenty of attractions have no LocationVisitor buffer at all: a building with only an
+    /// Attraction component (most landmarks) is never a visit location. The same pass tallies the
+    /// case-1 sightseers standing at those, so AttractionCrowdingSystem can still damp them on
+    /// the lot-area fallback (GetUnlistedSightseers). Nothing is written to those buildings.
     /// </summary>
     public partial class VisitorRegistrationSystem : GameSystemBase
     {
@@ -66,6 +81,13 @@ namespace TourismOverhaul.Systems
         private JobHandle m_LastJob;
 
         private int m_PassesSinceLog;
+
+        /// <summary>
+        /// Sightseers standing at each attraction that has no visitor list, rebuilt every pass by
+        /// ApplyJob. Read by AttractionCrowdingSystem's job; m_Readers holds those reads.
+        /// </summary>
+        private NativeHashMap<Entity, int> m_UnlistedSightseers;
+        private JobHandle m_Readers;
 
         /// <summary>Visitors added on the last pass, for diagnostics.</summary>
         public int LastSightseers { get; private set; }
@@ -81,6 +103,7 @@ namespace TourismOverhaul.Systems
             base.OnCreate();
 
             m_Added = new NativeArray<int>(2, Allocator.Persistent);
+            m_UnlistedSightseers = new NativeHashMap<Entity, int>(64, Allocator.Persistent);
 
             // CurrentVisit is enableable; the ones wanted are the disabled ones, so the query must
             // see past the enabled state.
@@ -96,13 +119,47 @@ namespace TourismOverhaul.Systems
         protected override void OnDestroy()
         {
             m_LastJob.Complete();
+            m_Readers.Complete();
 
             if (m_Added.IsCreated)
             {
                 m_Added.Dispose();
             }
 
+            if (m_UnlistedSightseers.IsCreated)
+            {
+                m_UnlistedSightseers.Dispose();
+            }
+
             base.OnDestroy();
+        }
+
+        protected override void OnGameLoadingComplete(Colossal.Serialization.Entities.Purpose purpose, GameMode mode)
+        {
+            base.OnGameLoadingComplete(purpose, mode);
+
+            // Keys name buildings in the old world.
+            m_LastJob.Complete();
+            m_Readers.Complete();
+            m_Readers = default;
+            m_UnlistedSightseers.Clear();
+        }
+
+        /// <summary>
+        /// Sightseers standing at each attraction that has no LocationVisitor buffer, from the
+        /// last pass. Read it only in a job scheduled after <paramref name="dependency"/>, and
+        /// hand that job back through <see cref="AddSightseerReader"/>.
+        /// </summary>
+        internal NativeHashMap<Entity, int> GetUnlistedSightseers(out JobHandle dependency)
+        {
+            dependency = m_LastJob;
+            return m_UnlistedSightseers;
+        }
+
+        /// <summary>Registers a job reading the map, so the next pass waits for it before rewriting.</summary>
+        internal void AddSightseerReader(JobHandle reader)
+        {
+            m_Readers = JobHandle.CombineDependencies(m_Readers, reader);
         }
 
         protected override void OnUpdate()
@@ -134,11 +191,15 @@ namespace TourismOverhaul.Systems
                 m_WorkerType = GetComponentTypeHandle<Worker>(isReadOnly: true),
                 m_LocationVisitors = GetBufferLookup<LocationVisitor>(isReadOnly: true),
                 m_PropertyRenters = GetComponentLookup<PropertyRenter>(isReadOnly: true),
+                m_TouristHouseholds = GetComponentLookup<TouristHousehold>(isReadOnly: true),
+                m_HomelessHouseholds = GetComponentLookup<HomelessHousehold>(isReadOnly: true),
+                m_Attractions = GetComponentLookup<AttractivenessProvider>(isReadOnly: true),
                 m_Residents = GetComponentLookup<Game.Creatures.Resident>(isReadOnly: true),
                 m_Targets = GetComponentLookup<Target>(isReadOnly: true),
                 m_Found = found.AsParallelWriter()
             }, m_CitizenQuery, Dependency);
 
+            // The map is rewritten here, so wait for AttractionCrowdingSystem's last read of it.
             JobHandle applied = new ApplyJob
             {
                 m_Found = found,
@@ -146,18 +207,33 @@ namespace TourismOverhaul.Systems
                 m_CurrentVisits = GetComponentLookup<CurrentVisit>(),
                 m_ParkVisitorCounters = GetComponentLookup<ParkVisitorCounter>(),
                 m_FrameIndex = World.GetOrCreateSystemManaged<Game.Simulation.SimulationSystem>().frameIndex,
-                m_Added = m_Added
-            }.Schedule(scanned);
+                m_Added = m_Added,
+                m_UnlistedSightseers = m_UnlistedSightseers
+            }.Schedule(JobHandle.CombineDependencies(scanned, m_Readers));
+
+            m_Readers = default;
 
             Dependency = found.Dispose(applied);
             m_LastJob = Dependency;
+        }
+
+        private enum Kind : byte
+        {
+            /// <summary>A sightseer to list: a new visit, counted in the park statistics.</summary>
+            NewVisit,
+
+            /// <summary>A visitor dropped by an errand, listed again but not counted again.</summary>
+            Relisted,
+
+            /// <summary>A sightseer at an attraction with no list: only tallied.</summary>
+            Unlisted
         }
 
         private struct Registration
         {
             public Entity m_Citizen;
             public Entity m_Building;
-            public bool m_NewVisit;
+            public Kind m_Kind;
         }
 
         [BurstCompile]
@@ -172,6 +248,9 @@ namespace TourismOverhaul.Systems
             [ReadOnly] public ComponentTypeHandle<Worker> m_WorkerType;
             [ReadOnly] public BufferLookup<LocationVisitor> m_LocationVisitors;
             [ReadOnly] public ComponentLookup<PropertyRenter> m_PropertyRenters;
+            [ReadOnly] public ComponentLookup<TouristHousehold> m_TouristHouseholds;
+            [ReadOnly] public ComponentLookup<HomelessHousehold> m_HomelessHouseholds;
+            [ReadOnly] public ComponentLookup<AttractivenessProvider> m_Attractions;
             [ReadOnly] public ComponentLookup<Game.Creatures.Resident> m_Residents;
             [ReadOnly] public ComponentLookup<Target> m_Targets;
 
@@ -195,37 +274,42 @@ namespace TourismOverhaul.Systems
 
                     Entity building = buildings[i].m_CurrentBuilding;
 
-                    if (building == Entity.Null || !m_LocationVisitors.HasBuffer(building))
+                    if (building == Entity.Null)
                     {
                         continue;
                     }
 
-                    // Home, hotel and workplace are where the citizen belongs, not a visit.
-                    if (members.IsCreated && Property(members[i].m_Household) == building)
+                    bool listed = m_LocationVisitors.HasBuffer(building);
+
+                    // Without a list, only a sightseer at an attraction is of interest.
+                    if (!listed && !m_Attractions.HasComponent(building))
                     {
                         continue;
                     }
 
-                    if (workers.IsCreated && Property(workers[i].m_Workplace) == building)
+                    if (BelongsAt(members, workers, i, building))
                     {
                         continue;
                     }
 
-                    bool newVisit;
+                    Entity creature = transports.IsCreated ? transports[i].m_CurrentTransport : Entity.Null;
+                    Kind kind;
 
                     if (purposes.IsCreated)
                     {
                         // Leisure is the game's own case, and every other purpose is not a visit.
-                        if (purposes[i].m_Purpose != Purpose.VisitAttractions)
+                        // A body still out walking must have arrived here: see the class summary.
+                        if (purposes[i].m_Purpose != Purpose.VisitAttractions
+                            || (HasBody(creature) && !HasArrivedAt(creature, building)))
                         {
                             continue;
                         }
 
-                        newVisit = true;
+                        kind = listed ? Kind.NewVisit : Kind.Unlisted;
                     }
-                    else if (transports.IsCreated && HasArrivedAt(transports[i].m_CurrentTransport, building))
+                    else if (listed && HasArrivedAt(creature, building))
                     {
-                        newVisit = false;
+                        kind = Kind.Relisted;
                     }
                     else
                     {
@@ -236,15 +320,52 @@ namespace TourismOverhaul.Systems
                     {
                         m_Citizen = citizens[i],
                         m_Building = building,
-                        m_NewVisit = newVisit
+                        m_Kind = kind
                     });
                 }
+            }
+
+            /// <summary>
+            /// The building is where the citizen belongs, not a visit: its home, its tourist
+            /// household's hotel, its homeless household's temporary home (a park, typically), or
+            /// its workplace. Renters are resolved to the building they rent.
+            /// </summary>
+            private bool BelongsAt(NativeArray<HouseholdMember> members, NativeArray<Worker> workers,
+                int i, Entity building)
+            {
+                if (members.IsCreated)
+                {
+                    Entity household = members[i].m_Household;
+
+                    if (Property(household) == building)
+                    {
+                        return true;
+                    }
+
+                    if (m_TouristHouseholds.TryGetComponent(household, out TouristHousehold tourist)
+                        && tourist.m_Hotel != Entity.Null && Property(tourist.m_Hotel) == building)
+                    {
+                        return true;
+                    }
+
+                    if (m_HomelessHouseholds.TryGetComponent(household, out HomelessHousehold homeless)
+                        && homeless.m_TempHome != Entity.Null && Property(homeless.m_TempHome) == building)
+                    {
+                        return true;
+                    }
+                }
+
+                return workers.IsCreated && Property(workers[i].m_Workplace) == building;
             }
 
             private Entity Property(Entity renter) =>
                 renter != Entity.Null && m_PropertyRenters.TryGetComponent(renter, out PropertyRenter rented)
                     ? rented.m_Property
                     : renter;
+
+            /// <summary>The citizen is out in the world as a resident creature, not inside.</summary>
+            private bool HasBody(Entity creature) =>
+                creature != Entity.Null && m_Residents.HasComponent(creature);
 
             /// <summary>The citizen's body has reached this building and is staying there.</summary>
             private bool HasArrivedAt(Entity creature, Entity building) =>
@@ -265,18 +386,29 @@ namespace TourismOverhaul.Systems
             public ComponentLookup<ParkVisitorCounter> m_ParkVisitorCounters;
             public uint m_FrameIndex;
             public NativeArray<int> m_Added;
+            public NativeHashMap<Entity, int> m_UnlistedSightseers;
 
             public void Execute()
             {
+                m_UnlistedSightseers.Clear();
+
                 while (m_Found.TryDequeue(out Registration item))
                 {
+                    if (item.m_Kind == Kind.Unlisted)
+                    {
+                        m_UnlistedSightseers.TryGetValue(item.m_Building, out int running);
+                        m_UnlistedSightseers[item.m_Building] = running + 1;
+                        continue;
+                    }
+
+                    bool newVisit = item.m_Kind == Kind.NewVisit;
                     DynamicBuffer<LocationVisitor> visitors = m_LocationVisitors[item.m_Building];
 
                     if (!Contains(visitors, item.m_Citizen))
                     {
                         visitors.Add(new LocationVisitor { m_Visitor = item.m_Citizen });
 
-                        if (item.m_NewVisit && m_ParkVisitorCounters.TryGetComponent(item.m_Building, out ParkVisitorCounter counter))
+                        if (newVisit && m_ParkVisitorCounters.TryGetComponent(item.m_Building, out ParkVisitorCounter counter))
                         {
                             counter.m_CurrentMonthVisitors = math.min(counter.m_CurrentMonthVisitors + 1, 2147483646);
                             counter.m_CurrentYearVisitors = math.min(counter.m_CurrentYearVisitors + 1, 2147483646);
@@ -289,7 +421,7 @@ namespace TourismOverhaul.Systems
                             m_ParkVisitorCounters[item.m_Building] = counter;
                         }
 
-                        m_Added[item.m_NewVisit ? 0 : 1]++;
+                        m_Added[newVisit ? 0 : 1]++;
                     }
 
                     m_CurrentVisits.SetComponentEnabled(item.m_Citizen, true);
