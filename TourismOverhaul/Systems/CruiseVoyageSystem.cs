@@ -54,7 +54,7 @@ namespace TourismOverhaul.Systems
     ///
     /// Every query that treats a LodgingProvider as a hotel asks for more than that component.
     /// LodgingProviderSystem and HotelCapacitySystem both require PropertyRenter, ServiceAvailable
-    /// and ProcessingCompany; the room counts in TourismPanelUISystem and TouristDemandSystem
+    /// and ProcessingCompany; the room counts in TouristDemandSystem (which the panel reads)
     /// require PropertyRenter and Renter. A harbour has none of those, so it is never billed, never
     /// counted as capacity, and never reported as a hotel. The marker component
     /// CruiseTerminalLodging records which buildings we equipped so the provider can be taken off
@@ -2685,7 +2685,7 @@ namespace TourismOverhaul.Systems
         {
             TourismOverhaulSetting settings = Mod.Settings;
 
-            int hours = settings != null ? math.clamp(settings.CruiseShoreLeaveHours, 2, 48) : 8;
+            int hours = settings != null ? math.clamp(settings.CruiseShoreLeaveHours, 2, 48) : 12;
 
             return (uint)((ulong)kFramesPerDay * (ulong)hours / 24UL);
         }

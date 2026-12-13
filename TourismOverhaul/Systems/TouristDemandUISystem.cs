@@ -37,16 +37,6 @@ namespace TourismOverhaul.Systems
         private const string kFactorAtCeiling = "AtCeiling";
         private const string kFactorConnections = "Connections";
 
-        /// <summary>
-        /// People a free hotel room can sleep.
-        ///
-        /// Rooms are booked per household, not per person (HotelReserveJob:182-189), so this is the
-        /// average party size — measured at roughly 2.3 across a mature city, and a property of how
-        /// the game composes tourist households rather than anything this mod chooses. The same
-        /// figure as TouristDemandSystem's kAveragePartySize, which is private to that system.
-        /// </summary>
-        private const float kPeoplePerRoom = 2.3f;
-
         private ValueBinding<float> m_Demand;
         private RawValueBinding m_Factors;
 
@@ -202,7 +192,7 @@ namespace TourismOverhaul.Systems
         /// </summary>
         private static int SleepingSpaceFree(int roomsFree)
         {
-            return (int)math.round(roomsFree * kPeoplePerRoom);
+            return (int)math.round(roomsFree * TouristDemandSystem.kAveragePartySize);
         }
 
         /// <summary>

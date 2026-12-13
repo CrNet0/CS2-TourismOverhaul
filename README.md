@@ -16,7 +16,7 @@ against the defects.
 | A2 | No capacity awareness — a saturated entrance keeps its full share, and arrivals that can't move on are deleted | `TouristRoutingSystem` |
 | B | Tourist target is a flat ~1,500 regardless of city size | `TouristDemandSystem` |
 | C | Length of stay declared, serialized, and never implemented | `TouristStaySystem` |
-| D | Panel reports ~8x the achievable figure; count omits tourists in transit | `TourismReportingSystem` |
+| D | Panel reports ~8x the achievable figure; count omits tourists in transit | `TouristDemandSystem` |
 | E | Hotels cannot be zoned for — they appear at random inside mixed commercial groups | `HotelZoneSystem` |
 | F | Lodging demand is measured against raw room capacity, so adding rooms suppresses hotel construction | `TouristEconomySystem` |
 | G | Tourist target search fails from where arrivals stand, evicting them as `TouristNoTarget` | `TouristTargetSearchSystem` |
@@ -27,7 +27,7 @@ against the defects.
 
 Plus optional extras: a hotel room multiplier (`HotelCapacitySystem`), resident holidays
 (`ResidentTravelSystem`), three new Tourism info view rows (`TourismPanelUISystem` + the `ui`
-module), and a coloured tourist marker (`TouristHighlightSystem`, `TouristMarkerRenderSystem`).
+module), and a coloured tourist marker (`TouristMarkerRenderSystem`).
 
 ### A — Arrival routing (the big one)
 
@@ -93,16 +93,17 @@ building and extension prefabs by **Attraction and park visitor capacity** (defa
 commercial leisure companies, whose capacity comes from `VisitLocationPerCellData` and also sets
 their price per visit, and amusement rides.
 
-`ParkVisitorSpreadSystem` still counts visitors standing in each park and marks a park over its
-limit (lot cells × **Park visitor limit**) as full, clearing it below three quarters. Inside a
-park, visitors on an over-full lawn re-roll their spot with the native re-path.
+The mod no longer keeps a park limit of its own: a park is full when the game's own visitor list
+reaches its (scaled) capacity. Inside a park, `ParkVisitorSpreadSystem` lets visitors on an
+over-full lawn re-roll their spot with the native re-path, and leaves anyone queued for a ride.
 
 Tourists also reach parks through `Attractions` leisure (30% of their rolls,
 `SelectLeisureType:524-527`), which scores every building with an `AttractivenessProvider` by
 attractiveness and never looks at `LeisureProvider`. `AttractionCrowdingSystem` covers that route:
-it damps each attraction by the visitors actually counted on site, drops a full park to a 10%
-floor, and applies the factor in a Burst job ordered after the game's `AttractionSystem`, which
-rewrites every value every 256 frames. The 1.7 attraction search still has no capacity term of its
+it damps each attraction by the game's own count against its capacity, through the game's
+occupancy curve (`LeisureConfigData`), drops one at the hard cap to a 10% floor, and applies the
+factor in a Burst job ordered after the game's `AttractionSystem`, which rewrites every value every
+256 frames. The same job applies the historic-building bonus, which would otherwise be overwritten. The 1.7 attraction search still has no capacity term of its
 own, so this route remains the mod's.
 
 Deciding who is standing in a park is a lane fact (`CreatureLaneFlags.Hangaround | EndReached`):
@@ -131,7 +132,8 @@ the native `TouristLeaveSystem`.
 
 `m_AverageTourists = 12500 * probability`, against a target that never exceeds 1,500. And
 `CountHouseholdDataSystem` only counts tourist households holding a `Target`, hiding every tourist
-in transit.
+in transit. `TouristDemandSystem` writes its own census into `m_CurrentTourists` right after the
+game's `TourismSystem` runs; the native `m_AverageTourists` is not read anywhere in 1.7.
 
 ### E — Hotel and motel zones
 
@@ -417,7 +419,7 @@ See [PUBLISHING.md](PUBLISHING.md).
 ```
 TourismOverhaul/          managed mod (net48)
   Systems/                one file per fix
-  Components/             TouristOutline marker
+  Components/             saved per-city state (cruise voyages, ledger, hotel welcome)
   Properties/             publish configuration, thumbnail
 ui/                       frontend module (.mjs) for the Tourism info view rows
   src/images/             zone toolbar icons, emitted to coui://ui-mods/images/

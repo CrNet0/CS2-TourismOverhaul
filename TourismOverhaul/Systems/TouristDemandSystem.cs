@@ -73,7 +73,7 @@ namespace TourismOverhaul.Systems
         /// households to create. Measured at roughly 2.3 across a session with the group-size
         /// preference at its default; the exact value only affects how briskly the gap closes.
         /// </summary>
-        private const float kAveragePartySize = 2.3f;
+        internal const float kAveragePartySize = 2.3f;
 
         /// <summary>
         /// Updates over which to close the shortfall. This system runs 1,024 times per in-game
