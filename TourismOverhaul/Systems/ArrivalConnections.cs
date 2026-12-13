@@ -20,6 +20,10 @@ namespace TourismOverhaul.Systems
     /// So a connection's non-road types count only while a passenger line serves it. Road needs no
     /// line, since a road connection sits on the road. Train is held to the same rule as air and
     /// sea: a rail marker with no passenger train line is just as unreachable.
+    ///
+    /// These walks go through EntityManager and recurse through sub-objects and routes, so the
+    /// simulation systems do not call them directly: they read ArrivalConnectionCache, which
+    /// runs them once per connection at most every 1024 frames.
     /// </summary>
     internal static class ArrivalConnections
     {
@@ -85,7 +89,17 @@ namespace TourismOverhaul.Systems
         public static Entity CityEntryStop(EntityManager entityManager, Entity connection)
         {
             UsableTypes(entityManager, connection, out OutsideConnectionTransferType declared);
+            return CityEntryStop(entityManager, connection, declared);
+        }
 
+        /// <summary>
+        /// As above, for a caller that already has the connection's declared types from
+        /// <see cref="UsableTypes(EntityManager, Entity, out OutsideConnectionTransferType)"/>, so
+        /// the prefab is not read twice.
+        /// </summary>
+        public static Entity CityEntryStop(
+            EntityManager entityManager, Entity connection, OutsideConnectionTransferType declared)
+        {
             if ((declared & OutsideConnectionTransferType.Road) != 0)
             {
                 return Entity.Null;
