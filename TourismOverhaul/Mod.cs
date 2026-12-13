@@ -175,6 +175,11 @@ namespace TourismOverhaul
             // which is what turns a busy park into one static pile beside the entrance.
             updateSystem.UpdateAt<ParkVisitorSpreadSystem>(SystemUpdatePhase.GameSimulation);
 
+            // Lists visitors standing in a park or leisure building that game 1.7 leaves off its
+            // visitor list: sightseeing tourists, and visitors back from a short errand. Without
+            // it a busy park reads 0 visitors.
+            updateSystem.UpdateAt<VisitorRegistrationSystem>(SystemUpdatePhase.GameSimulation);
+
             // Makes old town buildings attractive in their own right, so a historic district draws
             // visitors without needing a landmark dropped into it.
             updateSystem.UpdateAt<HistoricAttractivenessSystem>(SystemUpdatePhase.GameSimulation);

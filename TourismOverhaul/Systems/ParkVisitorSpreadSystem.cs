@@ -93,7 +93,8 @@ namespace TourismOverhaul.Systems
             public const int OnFullSpots = 9;
             public const int WorstOccupancy = 10;
             public const int Examined = 11;
-            public const int Length = 12;
+            public const int RejectedRide = 12;
+            public const int Length = 13;
         }
 
         /// <summary>Classify's verdict for a creature that qualifies.</summary>
@@ -101,6 +102,8 @@ namespace TourismOverhaul.Systems
 
         private EntityQuery m_Query;
         private ComponentLookup<Curve> m_CurveData;
+        private BufferLookup<Game.Buildings.RideVisitors> m_RideVisitors;
+        private ComponentLookup<Game.Buildings.PropertyRenter> m_PropertyRenters;
 
         /// <summary>Written by the jobs, read one update later so nothing ever waits on them.</summary>
         private NativeArray<int> m_Counters;
@@ -151,6 +154,8 @@ namespace TourismOverhaul.Systems
             base.OnCreate();
 
             m_CurveData = GetComponentLookup<Curve>(isReadOnly: true);
+            m_RideVisitors = GetBufferLookup<Game.Buildings.RideVisitors>(isReadOnly: true);
+            m_PropertyRenters = GetComponentLookup<Game.Buildings.PropertyRenter>(isReadOnly: true);
             m_Counters = new NativeArray<int>(Counter.Length, Allocator.Persistent);
             m_ParkOccupancy = new NativeHashMap<Entity, int>(256, Allocator.Persistent);
 
@@ -243,6 +248,8 @@ namespace TourismOverhaul.Systems
             }
 
             m_CurveData.Update(this);
+            m_RideVisitors.Update(this);
+            m_PropertyRenters.Update(this);
             m_ParkOccupancy.Clear();
 
             // Keyed by spot, not visitor, so a few hundred entries covers a city. It grows if not.
@@ -285,6 +292,8 @@ namespace TourismOverhaul.Systems
                     m_Handles = handles,
                     m_Entities = entities,
                     m_CurveData = m_CurveData,
+                    m_RideVisitors = m_RideVisitors,
+                    m_PropertyRenters = m_PropertyRenters,
                     m_Occupancy = occupancy,
                     m_Counters = m_Counters,
                     m_DriftChance = math.clamp(settings.ParkVisitorMoveChance, 0, 100),
@@ -538,7 +547,8 @@ namespace TourismOverhaul.Systems
                 + $"busy {m_Counters[Counter.RejectedBusy]}, "
                 + $"path {m_Counters[Counter.RejectedPathBusy]}, "
                 + $"divert {m_Counters[Counter.RejectedDivert]}, "
-                + $"target {m_Counters[Counter.RejectedTarget]}; "
+                + $"target {m_Counters[Counter.RejectedTarget]}, "
+                + $"ride {m_Counters[Counter.RejectedRide]}; "
                 + $"{m_Counters[Counter.OnFullSpots]} on full spots, "
                 + $"{m_Counters[Counter.Relocated]} relocated, "
                 + $"busiest spot {m_Counters[Counter.WorstOccupancy]}; "
@@ -669,6 +679,8 @@ namespace TourismOverhaul.Systems
             [ReadOnly] public EntityStorageInfoLookup m_Entities;
             [ReadOnly] public ComponentLookup<Curve> m_CurveData;
             [ReadOnly] public NativeHashMap<Entity, int> m_Occupancy;
+            [ReadOnly] public BufferLookup<Game.Buildings.RideVisitors> m_RideVisitors;
+            [ReadOnly] public ComponentLookup<Game.Buildings.PropertyRenter> m_PropertyRenters;
 
             public NativeArray<int> m_Counters;
 
@@ -694,6 +706,16 @@ namespace TourismOverhaul.Systems
                     }
 
                     HumanCurrentLane lane = crowd.m_Lanes[i];
+
+                    // A ride's queue and seats belong to the game (AmusementRideOnboardingSystem).
+                    // Re-pathing a visitor there runs CheckPath, which clears the queue they stand
+                    // in, so the ride never finds them to board.
+                    if (lane.m_QueueEntity != Entity.Null || IsRideVisitor(ref crowd, i))
+                    {
+                        m_Counters[Counter.RejectedRide]++;
+                        continue;
+                    }
+
                     bool onLawn = (lane.m_Flags & CreatureLaneFlags.Area) != 0;
                     bool follower = crowd.IsFollower(i);
 
@@ -725,6 +747,19 @@ namespace TourismOverhaul.Systems
                         Relocate(ref crowd, i);
                     }
                 }
+            }
+
+            /// <summary>Headed for an amusement ride, whose building keeps a RideVisitors queue.</summary>
+            private bool IsRideVisitor(ref Crowd crowd, int i)
+            {
+                if (!crowd.m_Targets.IsCreated)
+                {
+                    return false;
+                }
+
+                Entity target = crowd.m_Targets[i].m_Target;
+                return target != Entity.Null
+                    && m_RideVisitors.HasBuffer(LeisureUtils.GetVisitLocation(target, ref m_PropertyRenters));
             }
 
             /// <summary>
