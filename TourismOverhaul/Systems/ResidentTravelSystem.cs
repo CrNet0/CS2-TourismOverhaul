@@ -54,16 +54,13 @@ namespace TourismOverhaul.Systems
 
         private BufferLookup<Game.Economy.Resources> m_Resources;
 
-        /// <summary>Written by the last update's jobs: [0] citizens away, [1] households sent.</summary>
+        /// <summary>Written by the last update's count job: [0] citizens away.</summary>
         private NativeArray<int> m_Results;
         private JobHandle m_LastJob;
         private bool m_CountPending;
 
         /// <summary>Citizens currently away from the city on holiday.</summary>
         public int CitizensAway { get; private set; }
-
-        /// <summary>Households sent away by this system since load. For diagnostics.</summary>
-        public int TripsSent { get; private set; }
 
         // 262144 / 512 = 512 updates per in-game day.
         private const int kUpdatesPerDay = 512;
@@ -77,7 +74,7 @@ namespace TourismOverhaul.Systems
             m_AddMeetingSystem = World.GetOrCreateSystemManaged<AddMeetingSystem>();
             m_SimulationSystem = World.GetOrCreateSystemManaged<SimulationSystem>();
             m_Resources = GetBufferLookup<Game.Economy.Resources>(isReadOnly: true);
-            m_Results = new NativeArray<int>(2, Allocator.Persistent);
+            m_Results = new NativeArray<int>(1, Allocator.Persistent);
 
             // Resident households only: moved in, not visitors, not already at an event.
             m_EligibleHouseholdQuery = GetEntityQuery(
@@ -98,7 +95,9 @@ namespace TourismOverhaul.Systems
                 ComponentType.Exclude<Deleted>(),
                 ComponentType.Exclude<Temp>());
 
-            RequireForUpdate(m_EligibleHouseholdQuery);
+            // No RequireForUpdate on the eligible households: the away count has to keep moving in
+            // a city where nobody can travel right now, or the panel would freeze on its last
+            // figure. OnUpdate stops before the sending pass when no household is eligible.
         }
 
         protected override void OnDestroy()
@@ -120,11 +119,9 @@ namespace TourismOverhaul.Systems
             if (m_CountPending)
             {
                 CitizensAway = m_Results[0];
-                TripsSent += m_Results[1];
             }
 
             m_Results[0] = 0;
-            m_Results[1] = 0;
 
             JobHandle job = new CountAwayJob
             {
@@ -171,23 +168,26 @@ namespace TourismOverhaul.Systems
 
             m_Resources.Update(this);
 
-            NativeList<Entity> households =
-                m_EligibleHouseholdQuery.ToEntityListAsync(Allocator.TempJob, out JobHandle listed);
+            // Chunks, not entities. Copying every eligible household into a list, tens of thousands
+            // of them, to pick at most a few hundred was most of this pass's cost; the chunk list is
+            // far smaller, and the job picks from it by index (see SendAwayJob).
+            NativeList<ArchetypeChunk> chunks =
+                m_EligibleHouseholdQuery.ToArchetypeChunkListAsync(Allocator.TempJob, out JobHandle listed);
             NativeQueue<AddMeetingSystem.AddMeeting> meetings =
                 m_AddMeetingSystem.GetMeetingQueue(out JobHandle meetingDeps);
 
             job = new SendAwayJob
             {
-                m_Households = households,
+                m_Chunks = chunks,
+                m_EntityType = GetEntityTypeHandle(),
                 m_Resources = m_Resources,
                 m_Meetings = meetings,
-                m_Results = m_Results,
                 m_Random = new Random(math.max(1u, m_SimulationSystem.frameIndex * 1664525u + 1013904223u)),
                 m_Count = departures,
                 m_MinimumSavings = settings.HolidayMinimumSavings,
             }.Schedule(JobHandle.CombineDependencies(job, listed, meetingDeps));
 
-            households.Dispose(job);
+            chunks.Dispose(job);
             m_AddMeetingSystem.AddWriter(job);
             m_LastJob = job;
             Dependency = job;
@@ -219,24 +219,35 @@ namespace TourismOverhaul.Systems
         }
 
         /// <summary>
-        /// Picks households at random and sends the ones with spare money on holiday, counting them
-        /// into m_Results[1]. A job because reading a household's money on the main thread waited
-        /// for every job that touches any Resources buffer.
+        /// Picks households at random and sends the ones with spare money on holiday. A job because
+        /// reading a household's money on the main thread waited for every job that touches any
+        /// Resources buffer.
+        ///
+        /// Each pick is a uniform index over every household in the query's chunks, resolved to
+        /// the chunk that holds it: the same distribution as indexing a flat list of them. None of
+        /// the query's components can be disabled, so every entity in those chunks matches.
         /// </summary>
         [BurstCompile]
         private struct SendAwayJob : IJob
         {
-            [ReadOnly] public NativeList<Entity> m_Households;
+            [ReadOnly] public NativeList<ArchetypeChunk> m_Chunks;
+            [ReadOnly] public EntityTypeHandle m_EntityType;
             [ReadOnly] public BufferLookup<Game.Economy.Resources> m_Resources;
             public NativeQueue<AddMeetingSystem.AddMeeting> m_Meetings;
-            public NativeArray<int> m_Results;
             public Random m_Random;
             public int m_Count;
             public int m_MinimumSavings;
 
             public void Execute()
             {
-                if (m_Households.Length == 0)
+                int total = 0;
+
+                for (int c = 0; c < m_Chunks.Length; c++)
+                {
+                    total += m_Chunks[c].Count;
+                }
+
+                if (total == 0)
                 {
                     return;
                 }
@@ -249,7 +260,7 @@ namespace TourismOverhaul.Systems
                 {
                     attempts++;
 
-                    Entity household = m_Households[m_Random.NextInt(m_Households.Length)];
+                    Entity household = Pick(m_Random.NextInt(total));
 
                     if (!m_Resources.TryGetBuffer(household, out DynamicBuffer<Game.Economy.Resources> resources))
                     {
@@ -270,8 +281,24 @@ namespace TourismOverhaul.Systems
 
                     sent++;
                 }
+            }
 
-                m_Results[1] += sent;
+            /// <summary>The household at a given index across all the chunks, in chunk order.</summary>
+            private Entity Pick(int index)
+            {
+                for (int c = 0; c < m_Chunks.Length; c++)
+                {
+                    ArchetypeChunk chunk = m_Chunks[c];
+
+                    if (index < chunk.Count)
+                    {
+                        return chunk.GetNativeArray(m_EntityType)[index];
+                    }
+
+                    index -= chunk.Count;
+                }
+
+                return Entity.Null;
             }
         }
     }

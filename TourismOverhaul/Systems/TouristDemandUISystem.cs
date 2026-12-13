@@ -2,15 +2,8 @@ using System.Collections.Generic;
 using Colossal.Serialization.Entities;
 using Colossal.UI.Binding;
 using Game;
-using Game.Buildings;
-using Game.Common;
-using Game.Companies;
-using Game.Economy;
 using Game.Simulation;
-using Game.Tools;
 using Game.UI;
-using Unity.Collections;
-using Unity.Entities;
 using Unity.Mathematics;
 
 namespace TourismOverhaul.Systems
@@ -18,10 +11,11 @@ namespace TourismOverhaul.Systems
     /// <summary>
     /// Publishes tourist demand as a seventh demand bar, in the shape the game's own six use.
     ///
-    /// Modelled on CityInfoUISystem rather than folded into TourismPanelUISystem: that system runs
-    /// at interval 512, around eight seconds of real play, and a demand bar stepping every eight
-    /// seconds reads as broken. This one takes the default UI interval and advances the smoothed
-    /// value from the frame delta, which is what the native bars do.
+    /// Modelled on CityInfoUISystem rather than folded into TourismPanelUISystem: that system
+    /// refreshes its figures every 512 frames, around eight seconds of real play, and a demand bar
+    /// stepping every eight seconds reads as broken. This one runs on every UI frame and advances
+    /// the smoothed value from the frame delta, which is what the native bars do; only the factor
+    /// list is throttled.
     ///
     /// See docs/DEMAND-UI-PLAN.md for the trace behind the numbers.
     /// </summary>
@@ -48,7 +42,8 @@ namespace TourismOverhaul.Systems
         ///
         /// Rooms are booked per household, not per person (HotelReserveJob:182-189), so this is the
         /// average party size — measured at roughly 2.3 across a mature city, and a property of how
-        /// the game composes tourist households rather than anything this mod chooses.
+        /// the game composes tourist households rather than anything this mod chooses. The same
+        /// figure as TouristDemandSystem's kAveragePartySize, which is private to that system.
         /// </summary>
         private const float kPeoplePerRoom = 2.3f;
 
@@ -57,23 +52,11 @@ namespace TourismOverhaul.Systems
 
         private TouristDemandSystem m_DemandSystem;
         private SimulationSystem m_SimulationSystem;
-        private EntityQuery m_HotelQuery;
 
         private UIUpdateState m_UpdateState;
 
         private float m_Smoothed;
         private uint m_LastFrameIndex;
-
-        /// <summary>
-        /// Free and total hotel rooms, refreshed on the factor cadence rather than per frame.
-        ///
-        /// Demand advances every frame and now depends on the free-room count, but counting them
-        /// walks every lodging chunk — far too much to repeat at UI frequency. Rooms change on the
-        /// scale of buildings being built and guests checking in, so a value up to 256 ticks old is
-        /// well inside what the smoothing would absorb anyway.
-        /// </summary>
-        private int m_RoomsFree;
-        private int m_RoomsTotal;
 
         /// <summary>
         /// Set on load so the first update snaps to the current value instead of animating up from
@@ -83,21 +66,18 @@ namespace TourismOverhaul.Systems
         /// </summary>
         private bool m_SnapNext = true;
 
+        /// <summary>
+        /// In-game only, as the native info view systems are (InfoviewUISystemBase). Neither the
+        /// menu nor the editor shows a demand bar.
+        /// </summary>
+        public override GameMode gameMode => GameMode.Game;
+
         protected override void OnCreate()
         {
             base.OnCreate();
 
             m_DemandSystem = World.GetOrCreateSystemManaged<TouristDemandSystem>();
             m_SimulationSystem = World.GetOrCreateSystemManaged<SimulationSystem>();
-
-            // Mirrors TourismPanelUISystem.m_HotelQuery — lodging companies renting a property,
-            // which is what LodgingProviderSystem maintains m_FreeRooms for.
-            m_HotelQuery = GetEntityQuery(
-                ComponentType.ReadOnly<LodgingProvider>(),
-                ComponentType.ReadOnly<PropertyRenter>(),
-                ComponentType.ReadOnly<Renter>(),
-                ComponentType.Exclude<Deleted>(),
-                ComponentType.Exclude<Temp>());
 
             AddBinding(m_Demand = new ValueBinding<float>(kGroup, "touristDemand", 0f));
             AddBinding(m_Factors = new RawValueBinding(kGroup, "touristDemandFactors", WriteFactors));
@@ -144,10 +124,9 @@ namespace TourismOverhaul.Systems
             uint delta = m_SimulationSystem.frameIndex - m_LastFrameIndex;
 
             // Refreshed before the first demand figure is computed, and thereafter on the factor
-            // cadence, so ComputeDemand never walks the lodging chunks itself.
+            // cadence, so ComputeDemand never waits for the demand job itself.
             if (m_SnapNext)
             {
-                CountRooms(out m_RoomsFree, out m_RoomsTotal);
                 RefreshOutlook();
             }
 
@@ -170,7 +149,6 @@ namespace TourismOverhaul.Systems
 
             if (m_UpdateState.Advance())
             {
-                CountRooms(out m_RoomsFree, out m_RoomsTotal);
                 RefreshOutlook();
                 m_Factors.Update();
             }
@@ -222,9 +200,9 @@ namespace TourismOverhaul.Systems
         /// figure is undefined when nothing is occupied, and would make the bar jitter with party
         /// size rather than with vacancy.
         /// </summary>
-        private int SleepingSpaceFree()
+        private static int SleepingSpaceFree(int roomsFree)
         {
-            return (int)math.round(m_RoomsFree * kPeoplePerRoom);
+            return (int)math.round(roomsFree * kPeoplePerRoom);
         }
 
         /// <summary>
@@ -279,10 +257,11 @@ namespace TourismOverhaul.Systems
             int current = math.max(0, m_DemandSystem.CurrentTourists);
             int appetite = math.max(0, ceiling - current);
 
-            // The same counts the demand figure was built from, so the bar and the factors beside
-            // it cannot describe different states.
-            int roomsFree = m_RoomsFree;
-            int roomsTotal = m_RoomsTotal;
+            // TouristDemandSystem's own room count, at most 256 frames old, and the same one the
+            // Tourism panel shows, so the two cannot disagree. Total is free rooms plus renters, so
+            // free is total less occupied.
+            int roomsTotal = m_DemandSystem.RoomsTotal;
+            int roomsFree = roomsTotal - m_DemandSystem.RoomsOccupied;
 
             if (ceiling == 0)
             {
@@ -293,7 +272,7 @@ namespace TourismOverhaul.Systems
 
             // Visitors who would come and have nowhere to sleep. The actionable one: this is what
             // painting a Hotels or Motels zone fixes.
-            int unhoused = math.max(0, appetite - SleepingSpaceFree());
+            int unhoused = math.max(0, appetite - SleepingSpaceFree(roomsFree));
 
             if (unhoused > 0)
             {
@@ -361,52 +340,6 @@ namespace TourismOverhaul.Systems
             }
 
             return factors;
-        }
-
-        /// <summary>
-        /// Free and total hotel rooms. Same shape as TourismPanelUISystem.CountRooms so the two
-        /// panels cannot disagree: total is free rooms plus current renters, because
-        /// LodgingProvider tracks only the free count.
-        /// </summary>
-        private void CountRooms(out int free, out int total)
-        {
-            // Chunk and lookup data read on the main thread is not waited for automatically, and
-            // the game's jobs and this mod's own (rebooking, room reclaim, the cruise sweep) write
-            // these, so wait for exactly those writers before reading.
-            EntityManager.CompleteDependencyBeforeRO<LodgingProvider>();
-            EntityManager.CompleteDependencyBeforeRO<Renter>();
-
-            free = 0;
-            total = 0;
-
-            ComponentTypeHandle<LodgingProvider> providerHandle =
-                GetComponentTypeHandle<LodgingProvider>(isReadOnly: true);
-            BufferTypeHandle<Renter> renterHandle = GetBufferTypeHandle<Renter>(isReadOnly: true);
-
-            NativeArray<ArchetypeChunk> chunks =
-                m_HotelQuery.ToArchetypeChunkArray(Allocator.Temp);
-
-            try
-            {
-                for (int c = 0; c < chunks.Length; c++)
-                {
-                    ArchetypeChunk chunk = chunks[c];
-                    NativeArray<LodgingProvider> providers = chunk.GetNativeArray(ref providerHandle);
-                    BufferAccessor<Renter> renters = chunk.GetBufferAccessor(ref renterHandle);
-
-                    for (int i = 0; i < chunk.Count; i++)
-                    {
-                        int freeRooms = math.max(0, providers[i].m_FreeRooms);
-
-                        free += freeRooms;
-                        total += freeRooms + renters[i].Length;
-                    }
-                }
-            }
-            finally
-            {
-                chunks.Dispose();
-            }
         }
     }
 }

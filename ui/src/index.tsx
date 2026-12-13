@@ -1,10 +1,6 @@
 import { ModRegistrar } from "cs2/modding";
 import { bindValue, useValue } from "cs2/api";
-import {
-  logInfoviewModules,
-  logSelectedInfoRegistry,
-  logSelectedVehicleModules,
-} from "mods/find-tourism-panel";
+import { logInfoviewModules, logSelectedVehicleModules } from "mods/find-tourism-panel";
 import {
   wrapVehiclePanel,
   VEHICLE_PANEL_PATH,
@@ -77,20 +73,6 @@ function registerCruiseDeparture(moduleRegistry: any): void {
   // InfoSection is different in the one way that matters: it is a shared component, so whatever
   // renders a section renders it. If a wrapper here is not invoked either, nothing in this panel is
   // reachable from a mod and the row belongs on another surface.
-  //
-  // Registered and never rendered, so dump the neighbourhood.
-  //
-  // The wrapper installs cleanly and its component is never invoked — no render line reaches the
-  // log at all. That rules out the bindings and the markup and leaves one explanation: whatever
-  // draws the selected-info sections does not obtain them from this module's export. The C# side
-  // gives each section a `group` string (InfoSectionBase.group, "PublicTransportVehicleSection"
-  // here), so the panel most likely resolves group → component through a registry, and extending
-  // the export changes something nothing renders.
-  //
-  // The registry cannot be read from disk — the interface ships packed in .cok archives — so it has
-  // to be found by listing what is there. This prints every selected-info module and its exports;
-  // the one to pin is whichever exports a map or a lookup rather than a section component.
-  logSelectedInfoRegistry(moduleRegistry);
 }
 
 const register: ModRegistrar = (moduleRegistry) => {
@@ -168,8 +150,8 @@ function registerDemand(moduleRegistry: any): void {
     "toolbar demand stack"
   );
 
-  // Diagnostic only: reports what the native factor row is handed, which is what will say whether
-  // our labels are missing because of a wrong key or a wrong shape.
+  // The factor rows beside the bar. The native row cannot find a label for our factor keys, so the
+  // wrapper draws ours itself in the native row's classes and leaves the game's own rows alone.
   tryExtend(
     moduleRegistry,
     "game-ui/game/components/city-info-panel/city-info-demand/demand-section/demand-factors.tsx",
@@ -177,19 +159,6 @@ function registerDemand(moduleRegistry: any): void {
     wrapDemandFactorDetail,
     "Demand factor row"
   );
-
-  // The right-hand detail pane — the one that describes the hovered section — is not in the
-  // /demand/i set, so it lives under a different name. Listed here so it can be pinned rather
-  // than guessed at, which is what cost four rounds on the locale keys.
-  const paneCandidates = moduleRegistry.find(/city-info/i) ?? [];
-
-  console.log(
-    `[TourismOverhaul] ${paneCandidates.length} module(s) matching /city-info/i:`
-  );
-
-  for (const [path, ...exports] of paneCandidates) {
-    console.log(`[TourismOverhaul]   ${path} → ${exports.join(", ")}`);
-  }
 
   if (!page || !toolbar) {
     logDemandModules(moduleRegistry);
@@ -263,7 +232,7 @@ const INFOVIEW_PANELS_PATH =
   "game-ui/game/components/infoviews/active-infoview-panel/components/infoview-panel-space.tsx";
 const INFOVIEW_PANELS_EXPORT = "InfoviewPanelSpace";
 
-/** Must match InfoviewPrefab.name in TourismFinanceViewSystem. */
+/** Must match TourismFinanceViewSystem.kViewName, the InfoviewPrefab's name. */
 const FINANCE_VIEW = "TourismOverhaul Finance";
 
 /** Stable marker, so a second registration does not nest the panel inside itself. */
