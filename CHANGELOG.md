@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [2.3.0] — 2026-12-13
+
 A review of the whole mod against game 1.7's own systems: fixes, less duplicated work, and less
 main-thread time.
 
