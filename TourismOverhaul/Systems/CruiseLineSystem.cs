@@ -196,9 +196,16 @@ namespace TourismOverhaul.Systems
             MaintainCruiseShip();
         }
 
-        /// <summary>The Cruise ship passengers setting, which is this ship's capacity.</summary>
-        private static int SettingCapacity() =>
-            Mod.Settings != null ? math.clamp(Mod.Settings.CruiseShipCapacity, 100, 5000) : 2000;
+        /// <summary>
+        /// The Cruise ship passengers setting, which is this ship's capacity: clamped to the slider's
+        /// range, and the setting's own default of 1500 before the settings exist.
+        ///
+        /// The one place it is read. CruiseVoyageSystem uses it for the load target and the terminal's
+        /// stand-in rooms; there were three copies, and their fallback of 2000 disagreed with the
+        /// setting's default.
+        /// </summary>
+        internal static int ConfiguredShipCapacity() =>
+            Mod.Settings != null ? math.clamp(Mod.Settings.CruiseShipCapacity, 100, 5000) : 1500;
 
         /// <summary>
         /// Creates the cruise ship: the stock passenger ship, copied, with the setting as its capacity.
@@ -252,7 +259,7 @@ namespace TourismOverhaul.Systems
                 WatercraftPrefab ship = (WatercraftPrefab)template.Clone(kShipName);
                 PublicTransport transport = ship.GetComponent<PublicTransport>();
                 int authored = transport.m_PassengerCapacity;
-                transport.m_PassengerCapacity = SettingCapacity();
+                transport.m_PassengerCapacity = ConfiguredShipCapacity();
 
                 if (ship.GetComponent<ThemeObject>() != null)
                 {
@@ -353,7 +360,7 @@ namespace TourismOverhaul.Systems
                 return;
             }
 
-            int capacity = SettingCapacity();
+            int capacity = ConfiguredShipCapacity();
 
             if (EntityManager.HasComponent<PublicTransportVehicleData>(ship))
             {

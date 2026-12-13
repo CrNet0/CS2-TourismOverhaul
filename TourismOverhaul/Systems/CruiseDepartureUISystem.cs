@@ -46,6 +46,24 @@ namespace TourismOverhaul.Systems
         /// <summary>Last selection explained in the log, so it says so once rather than per frame.</summary>
         private Entity m_LoggedSelection;
 
+        /// <summary>
+        /// Simulation frames between refreshes of the panel's figures, while the selection stays the
+        /// same. 64 frames is about a third of an in-game minute, finer than the clock it shows.
+        ///
+        /// This system runs in the UIUpdate phase, which ignores GetUpdateInterval: UpdateSystem
+        /// .Update(phase) (Game/UpdateSystem.cs:166) runs every system in a phase on every call, so
+        /// without a throttle of its own it resolved the selection, walked the cruise calls and
+        /// formatted a clock string on every rendered frame. UIUpdateState is how the game's own
+        /// interface systems throttle (InfoviewUISystemBase:32), counted in simulation frames, so a
+        /// paused game does no work at all.
+        /// </summary>
+        private const int kRefreshFrames = 64;
+
+        private UIUpdateState m_UpdateState;
+
+        /// <summary>The selection the bindings were last filled for; a new one is filled at once.</summary>
+        private Entity m_LastSelected;
+
         protected override void OnCreate()
         {
             base.OnCreate();
@@ -60,6 +78,21 @@ namespace TourismOverhaul.Systems
             AddBinding(m_Ashore = new ValueBinding<int>(kGroup, "cruiseAshore", 0));
 
             m_VoyageSystem = World.GetOrCreateSystemManaged<CruiseVoyageSystem>();
+            m_UpdateState = UIUpdateState.Create(World, kRefreshFrames);
+        }
+
+        /// <summary>
+        /// Forgets the last session's selection. An entity is only an index and a version, and the
+        /// next world reuses both, so a remembered one could name something unrelated there.
+        /// </summary>
+        protected override void OnGameLoadingComplete(
+            Colossal.Serialization.Entities.Purpose purpose, Game.GameMode mode)
+        {
+            base.OnGameLoadingComplete(purpose, mode);
+
+            m_LoggedSelection = Entity.Null;
+            m_LastSelected = Entity.Null;
+            m_UpdateState.ForceUpdate();
         }
 
         protected override void OnUpdate()
@@ -71,19 +104,38 @@ namespace TourismOverhaul.Systems
                 return;
             }
 
-            Entity vehicle = ResolveVehicle(m_SelectedInfoUISystem.selectedEntity);
+            // Refreshed when the selection changes, so a click is answered on the frame it lands,
+            // and otherwise every kRefreshFrames simulation frames.
+            Entity selected = m_SelectedInfoUISystem.selectedEntity;
+
+            if (selected != m_LastSelected)
+            {
+                m_LastSelected = selected;
+                m_UpdateState.ForceUpdate();
+            }
+
+            if (!m_UpdateState.Advance())
+            {
+                return;
+            }
+
+            Entity vehicle = ResolveVehicle(selected);
 
             if (vehicle == Entity.Null
                 || !EntityManager.HasComponent<Components.CruiseCall>(vehicle))
             {
                 // Not a docked cruise ship. Bindings only push when the value actually changes, so
-                // clearing every frame costs nothing once it has settled.
+                // clearing on every refresh costs nothing once it has settled.
                 m_Docked.Update(false);
                 m_DepartureTime.Update(string.Empty);
                 m_MinutesRemaining.Update(0);
                 m_Ashore.Update(0);
 
-                LogSelectionOnce(vehicle);
+                if (Mod.Settings != null && Mod.Settings.DiagnosticLogging)
+                {
+                    LogSelectionOnce(vehicle);
+                }
+
                 return;
             }
 
@@ -168,6 +220,7 @@ namespace TourismOverhaul.Systems
 
         /// <summary>
         /// Says once, per selection, why a selected public transport vehicle shows no sailing time.
+        /// Diagnostic logging only: it was a log line on every bus clicked.
         ///
         /// Two causes look identical from the panel — the vehicle is not a cruise ship at all, or it
         /// is one with no call open because it is between ports. Without this the only symptom is a

@@ -139,11 +139,14 @@ namespace TourismOverhaul.Components
         public uint m_ReboardFrame;
 
         /// <summary>
-        /// Non-zero while the party's citizens are physically aboard the ship.
+        /// No longer used: no system sets or reads it. Kept for compatibility, because it is part of
+        /// the saved layout (version 3), and the version scheme handles fields appended at the end,
+        /// not fields taken out of the middle. It is still written and read, so saves of every version
+        /// keep loading; remove it only with a layout version that stops writing it.
         ///
-        /// Set when they are loaded at the map edge and cleared when they walk off at the quay, so
-        /// the disembark step knows which parties still need taking off the vessel and the shore
-        /// systems know to leave the ones at sea alone.
+        /// It was set when a party was loaded aboard at the map edge and cleared when it walked off
+        /// at the quay, from the time the mod put people on the vessel by hand. The game boards and
+        /// lands them itself now, and <see cref="m_Homeward"/> says which way a party is going.
         /// </summary>
         public byte m_Aboard;
 
@@ -172,7 +175,7 @@ namespace TourismOverhaul.Components
             writer.Write(m_Terminal);
             writer.Write(m_ReboardFrame);
             writer.Write(m_Recalled);
-            writer.Write(m_Aboard);
+            writer.Write(m_Aboard); // Unused; kept so the layout stays readable by every version.
             writer.Write(m_Homeward);
         }
 
@@ -194,7 +197,7 @@ namespace TourismOverhaul.Components
 
             if (version >= 3)
             {
-                reader.Read(out m_Aboard);
+                reader.Read(out m_Aboard); // Unused; read so the fields after it line up.
             }
 
             if (version >= 4)
