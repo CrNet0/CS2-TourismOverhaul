@@ -7,6 +7,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [2.2.1] — 2026-12-13
+
+### Fixed
+
+- **Parks and attractions showed 0 visitors while full of people** (game 1.7). 1.7 adds a visitor
+  to a building's list in only one place: on arrival with a `Leisure` trip
+  (`CitizenTravelPurposeSystem.SetPresentVisitor`). Tourists on an attractions trip are never
+  listed. A visitor sent on a short errand after arriving (`ResidentAISystem.SetDivert`) is taken
+  off the list and never put back, and the park spread's re-rolls made those errands common. The
+  new `VisitorRegistrationSystem` lists both, the same way the game does (`LocationVisitor` +
+  `CurrentVisit`), so the game's own leaving paths remove them again. The visitor count, the "Too
+  crowded" icon, visit occupancy and the leisure search's capacity penalty now include them.
+- **Park spread no longer re-routes visitors queuing for, or headed to, an amusement ride.**
+  Re-pathing runs `CheckPath`, which clears the ride queue the visitor stands in, so
+  `AmusementRideOnboardingSystem` never found them to board.
+
 ## [2.2.0] — 2026-12-02
 
 Updated for game version 1.7.0f1.

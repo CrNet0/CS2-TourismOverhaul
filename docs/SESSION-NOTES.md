@@ -3,6 +3,32 @@
 Findings and decisions that are expensive to rediscover. Everything here was established by reading
 the decompiled game or by measurement in a live city; nothing is assumed.
 
+## 1.7's visitor list has one way in and many ways out
+
+The visitor figure, "Too crowded" icon, visit occupancy and leisure-search capacity penalty all read
+the building's `LocationVisitor` buffer (`LeisureUtils.CountPresent`). The only game code that adds
+to it is `CitizenTravelPurposeSystem.SetPresentVisitor`, when a citizen arrives with
+`TravelPurpose.Leisure`; the same pass then removes the `TravelPurpose`. Removal goes through
+`VisitorLeftEvent` from every leaving path, gated on `CurrentVisit` being enabled.
+
+Two consequences made busy parks read 0:
+
+- `VisitAttractions` arrivals only get `Arrived` cleared and are never listed. Under this mod most
+  park visitors are tourists on that trip.
+- A settled visitor given a new path runs `CheckPath` → `FindDivertTargets`. A household need sends
+  it to a shop next to the route through `SetDivert`, which sees `ResidentFlags.Arrived`, raises
+  `VisitorLeftEvent` and removes `CurrentBuilding`. `ReachTarget` restores `CurrentBuilding` on the
+  way back, but the `Leisure` purpose is already spent, so the citizen is never listed again.
+  `ParkVisitorSpreadSystem.Relocate` takes this path far more often than the native re-roll.
+
+`VisitorRegistrationSystem` restores the game's own invariant: a citizen is listed exactly when
+`CurrentVisit` is enabled and `CurrentBuilding` names the building (`LocationVisitorMismatchSystem`).
+It never removes anyone; the native leaving paths do that.
+
+Ride queues: onboarding picks visitors whose `HumanCurrentLane.m_QueueEntity` is set
+(`AmusementRideOnboardingUtils.FindClosestEligibleVisitor`), and `CheckPath` clears it. The park
+spread must never re-path a visitor in a queue or targeting a building with a `RideVisitors` buffer.
+
 ## Frame zero is a real frame, so it cannot mean "not yet"
 
 Cruise passengers loaded at the map edge have no port and no shore leave until the ship docks, so
