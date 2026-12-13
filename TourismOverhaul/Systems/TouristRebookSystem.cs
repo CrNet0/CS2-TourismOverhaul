@@ -45,24 +45,35 @@ namespace TourismOverhaul.Systems
         // Both passes walk every tourist household in the city (58k in a 665k save) to find the few
         // without a room: 6-10 ms per update on the main thread, spiking to 40 ms. They now run as one
         // Burst job, with the same walk in the same order.
+        //
+        // No component marks a displaced household, so there is no cheap query filter: LodgingSeeker
+        // is not one, because a guest whose hotel company folded usually still has a Target on the
+        // old building and TouristHouseholdBehaviorSystem (:58-66) skips such households without
+        // ever adding it. The walk therefore stays whole, but runs a quarter as often.
         private EntityStorageInfoLookup m_Entities;
         private ComponentLookup<LodgingProvider> m_LodgingProviders;
         private ComponentLookup<PropertyRenter> m_PropertyRenters;
         private ComponentLookup<CurrentBuilding> m_CurrentBuildings;
         private ComponentLookup<Game.Objects.OutsideConnection> m_OutsideConnections;
+        private ComponentLookup<Game.Pathfind.PathInformation> m_PathInformation;
+        private ComponentLookup<Target> m_Targets;
         private ComponentLookup<TouristHousehold> m_TouristHouseholds;
         private BufferLookup<Renter> m_Renters;
 
-        /// <summary>Households the last job rehoused; added to <see cref="Rebooked"/> on the next update.</summary>
-        private NativeReference<int> m_LastRebooked;
-        private JobHandle m_LastJob;
+        /// <summary>
+        /// 262144 frames per in-game day; 512 gives 512 passes a day, level with TouristLeaveSystem
+        /// and well before the evening eviction check. It used to be 128, which walked every tourist
+        /// household four times as often for no gain: a displaced guest waits at most 512 frames,
+        /// about 3 in-game minutes, and the per-pass cap is scaled by <see cref="kCapScale"/> so as
+        /// many households are rehoused per day as before.
+        /// </summary>
+        public override int GetUpdateInterval(SystemUpdatePhase phase) => 512;
 
-        /// <summary>Households rehoused since load. For diagnostics.</summary>
-        public int Rebooked { get; private set; }
-
-        // 262144 frames per in-game day; 128 gives 2048 passes/day, comfortably ahead of
-        // TouristLeaveSystem at 512 and well before the evening eviction check.
-        public override int GetUpdateInterval(SystemUpdatePhase phase) => 128;
+        /// <summary>
+        /// The rehousing cap setting was tuned for a pass every 128 frames; a pass now covers four
+        /// of those, so it rehouses four times the setting.
+        /// </summary>
+        private const int kCapScale = 512 / 128;
 
         protected override void OnCreate()
         {
@@ -73,9 +84,10 @@ namespace TourismOverhaul.Systems
             m_PropertyRenters = GetComponentLookup<PropertyRenter>(isReadOnly: true);
             m_CurrentBuildings = GetComponentLookup<CurrentBuilding>(isReadOnly: true);
             m_OutsideConnections = GetComponentLookup<Game.Objects.OutsideConnection>(isReadOnly: true);
+            m_PathInformation = GetComponentLookup<Game.Pathfind.PathInformation>(isReadOnly: true);
+            m_Targets = GetComponentLookup<Target>(isReadOnly: true);
             m_TouristHouseholds = GetComponentLookup<TouristHousehold>(isReadOnly: false);
             m_Renters = GetBufferLookup<Renter>(isReadOnly: false);
-            m_LastRebooked = new NativeReference<int>(Allocator.Persistent);
             m_EndFrameBarrier = World.GetOrCreateSystemManaged<EndFrameBarrier>();
 
             // Tourists with citizens but no room. Households already on their way out are left be,
@@ -103,20 +115,8 @@ namespace TourismOverhaul.Systems
                 ComponentType.Exclude<Temp>());
         }
 
-        protected override void OnDestroy()
-        {
-            m_LastJob.Complete();
-            m_LastRebooked.Dispose();
-            base.OnDestroy();
-        }
-
         protected override void OnUpdate()
         {
-            // Scheduled 128 frames ago; this only collects its count.
-            m_LastJob.Complete();
-            Rebooked += m_LastRebooked.Value;
-            m_LastRebooked.Value = 0;
-
             TourismOverhaulSetting settings = Mod.Settings;
 
             if (settings == null || !settings.RebookDisplacedTourists)
@@ -134,6 +134,8 @@ namespace TourismOverhaul.Systems
             m_PropertyRenters.Update(this);
             m_CurrentBuildings.Update(this);
             m_OutsideConnections.Update(this);
+            m_PathInformation.Update(this);
+            m_Targets.Update(this);
             m_TouristHouseholds.Update(this);
             m_Renters.Update(this);
 
@@ -153,17 +155,17 @@ namespace TourismOverhaul.Systems
                 m_PropertyRenters = m_PropertyRenters,
                 m_CurrentBuildings = m_CurrentBuildings,
                 m_OutsideConnections = m_OutsideConnections,
+                m_PathInformation = m_PathInformation,
+                m_Targets = m_Targets,
                 m_TouristHouseholds = m_TouristHouseholds,
                 m_Renters = m_Renters,
                 m_CommandBuffer = m_EndFrameBarrier.CreateCommandBuffer(),
-                m_Limit = settings.MaxRebookingsPerUpdate,
-                m_Rebooked = m_LastRebooked,
+                m_Limit = settings.MaxRebookingsPerUpdate * kCapScale,
             }.Schedule(JobHandle.CombineDependencies(Dependency, touristsReady, hotelsReady));
 
             touristChunks.Dispose(job);
             hotelChunks.Dispose(job);
             m_EndFrameBarrier.AddJobHandleForProducer(job);
-            m_LastJob = job;
             Dependency = job;
         }
 
@@ -178,12 +180,13 @@ namespace TourismOverhaul.Systems
             [ReadOnly] public ComponentLookup<PropertyRenter> m_PropertyRenters;
             [ReadOnly] public ComponentLookup<CurrentBuilding> m_CurrentBuildings;
             [ReadOnly] public ComponentLookup<Game.Objects.OutsideConnection> m_OutsideConnections;
+            [ReadOnly] public ComponentLookup<Game.Pathfind.PathInformation> m_PathInformation;
+            [ReadOnly] public ComponentLookup<Target> m_Targets;
             public ComponentLookup<LodgingProvider> m_LodgingProviders;
             public ComponentLookup<TouristHousehold> m_TouristHouseholds;
             public BufferLookup<Renter> m_Renters;
             public EntityCommandBuffer m_CommandBuffer;
             public int m_Limit;
-            public NativeReference<int> m_Rebooked;
 
             public void Execute()
             {
@@ -237,6 +240,16 @@ namespace TourismOverhaul.Systems
                             continue;
                         }
 
+                        // Not ours either: a hotel search is already under way, and its answer
+                        // books a room of its own. The native HotelReserveJob
+                        // (TouristFindTargetSystem:182-199) and the mod's AcceptTarget never look at
+                        // m_Hotel before booking, so rehousing such a household here would give it
+                        // a second room and a second renter entry when the search answers.
+                        if (SearchUnderWay(entities[i]))
+                        {
+                            continue;
+                        }
+
                         displaced.Add(entities[i]);
                     }
                 }
@@ -257,6 +270,22 @@ namespace TourismOverhaul.Systems
                 }
 
                 return true;
+            }
+
+            /// <summary>
+            /// Whether a hotel search will still act on this household: it holds a PathInformation
+            /// and no Target. Both searches, the native TouristFindTargetSystem (:278) and the mod's
+            /// TouristTargetSearchSystem, only take households without a Target, and read the
+            /// result from PathInformation (TouristFindTargetSystem:74-147).
+            ///
+            /// A Target alone is not a reason to skip. The game leaves a household's Target in
+            /// place for as long as it names a building (TouristHouseholdBehaviorSystem:58-66), so a
+            /// guest whose hotel company folded usually still carries a Target on the old hotel.
+            /// That is the household this system exists for, and no search will ever touch it.
+            /// </summary>
+            private bool SearchUnderWay(Entity household)
+            {
+                return m_PathInformation.HasComponent(household) && !m_Targets.HasComponent(household);
             }
 
             /// <summary>
@@ -314,8 +343,6 @@ namespace TourismOverhaul.Systems
                             {
                                 m_CommandBuffer.AddComponent(household, new Target(property));
                             }
-
-                            m_Rebooked.Value++;
                         }
 
                         m_LodgingProviders[hotel] = provider;

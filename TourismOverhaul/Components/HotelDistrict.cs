@@ -24,6 +24,11 @@ namespace TourismOverhaul.Components
     /// "Nothing serialized for component null. Use IEmptySerializable instead" — it saves the
     /// component's presence and expects payload. IEmptySerializable is the contract for
     /// presence-only components, which is exactly what this is.
+    ///
+    /// Nothing reads or adds this any more: the hotel-district approach was replaced by
+    /// HotelZoneSystem (see HotelDistrictSystem.cs). The type is kept only so that saves made
+    /// while it was in use, which carry it on their districts, still deserialize. Do not delete or
+    /// rename it.
     /// </remarks>
     [StructLayout(LayoutKind.Sequential, Size = 1)]
     public struct HotelDistrict : IComponentData, IQueryTypeParameter, IEmptySerializable

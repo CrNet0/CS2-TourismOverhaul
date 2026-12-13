@@ -32,6 +32,11 @@ namespace TourismOverhaul.Systems
     /// The pass runs as a Burst job scheduled after the jobs that write TouristHousehold. On the
     /// main thread it had to wait for all of them first — including every job that merely reads the
     /// component, because it writes — which measured 83 ms per update, up to 365 ms.
+    ///
+    /// Each pass visits one sixteenth of tourist households, the UpdateFrame slot native
+    /// TouristLeaveSystem picks for the same frame (TouristLeaveSystem:142, skipping the rest at
+    /// :49). Every household is still seen every 16 x 512 = 8192 frames, about 1/32 of an in-game
+    /// day, which is far finer than a stay: no stay is shorter than a quarter of a day.
     /// </summary>
     public partial class TouristStaySystem : GameSystemBase
     {
@@ -52,9 +57,12 @@ namespace TourismOverhaul.Systems
             m_SimulationSystem = World.GetOrCreateSystemManaged<SimulationSystem>();
             m_EndFrameBarrier = World.GetOrCreateSystemManaged<EndFrameBarrier>();
 
+            // TouristHousehold is read-only in the query: the job reads and writes it through a
+            // lookup, so only the chunks it actually changes are marked changed.
             m_TouristHouseholdQuery = GetEntityQuery(
-                ComponentType.ReadWrite<TouristHousehold>(),
+                ComponentType.ReadOnly<TouristHousehold>(),
                 ComponentType.ReadOnly<HouseholdCitizen>(),
+                ComponentType.ReadOnly<UpdateFrame>(),
                 ComponentType.Exclude<MovingAway>(),
                 ComponentType.Exclude<Deleted>(),
                 ComponentType.Exclude<Temp>());
@@ -75,12 +83,18 @@ namespace TourismOverhaul.Systems
             JobHandle job = new StayJob
             {
                 m_EntityType = GetEntityTypeHandle(),
-                m_TouristType = GetComponentTypeHandle<TouristHousehold>(isReadOnly: false),
-                m_CommandBuffer = m_EndFrameBarrier.CreateCommandBuffer(),
+                m_UpdateFrameType = GetSharedComponentTypeHandle<UpdateFrame>(),
+                // Read-write, because m_LeavingTime is written back through it. Writing through the
+                // lookup rather than a read-write chunk array leaves a chunk whose households need
+                // no change untouched, instead of marking every chunk changed on every pass.
+                m_Tourists = GetComponentLookup<TouristHousehold>(isReadOnly: false),
+                m_CommandBuffer = m_EndFrameBarrier.CreateCommandBuffer().AsParallelWriter(),
+                m_UpdateFrameIndex = SimulationUtils.GetUpdateFrameWithInterval(
+                    frame, (uint)GetUpdateInterval(SystemUpdatePhase.GameSimulation), 16),
                 m_Frame = frame,
                 m_AverageStayFrames = (uint)math.max(1, settings.AverageStayDays) * kFramesPerDay,
                 m_Seed = math.max(1u, frame * 2654435761u + 1013904223u),
-            }.Schedule(m_TouristHouseholdQuery, Dependency);
+            }.ScheduleParallel(m_TouristHouseholdQuery, Dependency);
 
             m_EndFrameBarrier.AddJobHandleForProducer(job);
             Dependency = job;
@@ -90,8 +104,12 @@ namespace TourismOverhaul.Systems
         private struct StayJob : IJobChunk
         {
             [ReadOnly] public EntityTypeHandle m_EntityType;
-            public ComponentTypeHandle<TouristHousehold> m_TouristType;
-            public EntityCommandBuffer m_CommandBuffer;
+            [ReadOnly] public SharedComponentTypeHandle<UpdateFrame> m_UpdateFrameType;
+
+            // Safe in parallel: each household is read and written only by the chunk holding it.
+            [NativeDisableParallelForRestriction] public ComponentLookup<TouristHousehold> m_Tourists;
+            public EntityCommandBuffer.ParallelWriter m_CommandBuffer;
+            public uint m_UpdateFrameIndex;
             public uint m_Frame;
             public uint m_AverageStayFrames;
             public uint m_Seed;
@@ -99,15 +117,20 @@ namespace TourismOverhaul.Systems
             public void Execute(
                 in ArchetypeChunk chunk, int unfilteredChunkIndex, bool useEnabledMask, in v128 chunkEnabledMask)
             {
+                if (chunk.GetSharedComponent(m_UpdateFrameType).m_Index != m_UpdateFrameIndex)
+                {
+                    return;
+                }
+
                 NativeArray<Entity> entities = chunk.GetNativeArray(m_EntityType);
-                NativeArray<TouristHousehold> tourists = chunk.GetNativeArray(ref m_TouristType);
 
                 // One stream per chunk. The stay lengths only need to be spread, not reproduced.
                 Random random = Random.CreateFromIndex(m_Seed + (uint)unfilteredChunkIndex);
 
                 for (int j = 0; j < chunk.Count; j++)
                 {
-                    TouristHousehold tourist = tourists[j];
+                    Entity household = entities[j];
+                    TouristHousehold tourist = m_Tourists[household];
 
                     // No room booked yet: native TouristLeaveSystem owns this case.
                     if (tourist.m_Hotel == Entity.Null)
@@ -116,7 +139,7 @@ namespace TourismOverhaul.Systems
                         if (tourist.m_LeavingTime != 0u)
                         {
                             tourist.m_LeavingTime = 0u;
-                            tourists[j] = tourist;
+                            m_Tourists[household] = tourist;
                         }
 
                         continue;
@@ -126,7 +149,7 @@ namespace TourismOverhaul.Systems
                     {
                         // Just checked in — decide how long they are here for.
                         tourist.m_LeavingTime = m_Frame + GetStayLength(ref random, m_AverageStayFrames);
-                        tourists[j] = tourist;
+                        m_Tourists[household] = tourist;
                         continue;
                     }
 
@@ -134,7 +157,8 @@ namespace TourismOverhaul.Systems
                     {
                         // Stay is over. MoveAwayReason.None marks an ordinary departure rather
                         // than one of the native failure reasons.
-                        CitizenUtils.HouseholdMoveAway(m_CommandBuffer, entities[j], MoveAwayReason.None);
+                        CitizenUtils.HouseholdMoveAway(
+                            m_CommandBuffer, unfilteredChunkIndex, household, MoveAwayReason.None);
                     }
                 }
             }

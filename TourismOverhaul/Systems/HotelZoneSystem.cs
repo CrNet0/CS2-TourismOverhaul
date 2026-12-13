@@ -5,6 +5,7 @@ using Game.Prefabs;
 using Game.Zones;
 using Unity.Collections;
 using Unity.Entities;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace TourismOverhaul.Systems
@@ -142,6 +143,12 @@ namespace TourismOverhaul.Systems
         private bool m_ZonesCreated;
         private bool m_BuildingsMoved;
 
+        /// <summary>
+        /// Set when a load finished before the buildings could be moved, so the load-time clearing
+        /// of condemned lodging waits for the fallback move in <see cref="OnUpdate"/>.
+        /// </summary>
+        private bool m_ClearCondemnedPending;
+
         /// <summary>Building prefabs moved into the hotel zone. For diagnostics.</summary>
         public int HotelBuildingsMoved { get; private set; }
 
@@ -237,7 +244,25 @@ namespace TourismOverhaul.Systems
             // Condemned into the save, and CondemnedBuildingSystem deletes it long before
             // ZoneCheckSystem gets round to clearing the flag, so without this a save made during
             // the old window would keep demolishing hotels that are now perfectly valid.
-            ClearCondemnedLodging();
+            //
+            // Only once the buildings point at their zones: before that, every hotel on a lodging
+            // cell fails the zone test below, which would keep it condemned. If the move is still
+            // waiting, OnUpdate does this straight after it.
+            if (m_BuildingsMoved || !m_ZonesCreated)
+            {
+                ClearCondemnedLodging();
+                m_ClearCondemnedPending = false;
+            }
+            else
+            {
+                m_ClearCondemnedPending = true;
+            }
+
+            // The update only exists for the fallback below. Waking every 64 frames for the rest
+            // of the session to find nothing to do is waste, so it runs only while the move is
+            // still outstanding. The load callbacks above arrive whether or not it is enabled, so
+            // the next load re-arms it.
+            Enabled = m_ZonesCreated && !m_BuildingsMoved;
         }
 
         protected override void OnUpdate()
@@ -245,10 +270,24 @@ namespace TourismOverhaul.Systems
             // Fallback only, for the case where the zone types were not ready during load.
             if (m_BuildingsMoved || !m_ZonesCreated)
             {
+                Enabled = false;
                 return;
             }
 
             m_BuildingsMoved = MoveBuildingsIntoZones();
+
+            if (!m_BuildingsMoved)
+            {
+                return;
+            }
+
+            if (m_ClearCondemnedPending)
+            {
+                ClearCondemnedLodging();
+                m_ClearCondemnedPending = false;
+            }
+
+            Enabled = false;
         }
 
         /// <summary>
@@ -1060,6 +1099,14 @@ namespace TourismOverhaul.Systems
         /// removes that icon on the branch where it finds Condemned still attached (:301-305), so
         /// removing the component on its own strands the icon permanently: the building is fine but
         /// still wears the condemned marker forever.
+        ///
+        /// Only a building that would pass ZoneCheckSystem's own test now is cleared — see
+        /// <see cref="WouldPassZoneCheck"/>. The condemnations this exists for came from hotels
+        /// judged against the commercial zone their prefab named while the cells under them
+        /// already said hotel; once the prefab is repointed those hotels pass, and are cleared. A
+        /// hotel condemned because the player really zoned something else under it still fails,
+        /// and stays condemned, as it would without the mod. Clearing every lodging building
+        /// regardless made such a hotel immune for good after one reload.
         /// </summary>
         private void ClearCondemnedLodging()
         {
@@ -1086,8 +1133,11 @@ namespace TourismOverhaul.Systems
                 m_IconCommandSystem.CreateCommandBuffer();
 
             int cleared = 0;
+            int kept = 0;
 
             NativeArray<Entity> buildings = condemnedQuery.ToEntityArray(Allocator.Temp);
+            List<ZoneBlock> blocks = null;
+
             try
             {
                 for (int i = 0; i < buildings.Length; i++)
@@ -1098,6 +1148,15 @@ namespace TourismOverhaul.Systems
                         || EntityManager.GetComponentData<BuildingPropertyData>(prefab).m_AllowedSold
                            != Resource.Lodging)
                     {
+                        continue;
+                    }
+
+                    // Read once, and only when there is a condemned lodging building to test.
+                    blocks = blocks ?? CollectZoneBlocks();
+
+                    if (!WouldPassZoneCheck(buildings[i], prefab, blocks))
+                    {
+                        kept++;
                         continue;
                     }
 
@@ -1115,10 +1174,205 @@ namespace TourismOverhaul.Systems
                 buildings.Dispose();
             }
 
-            if (cleared > 0)
+            if (cleared > 0 || kept > 0)
             {
-                Mod.Log.Info($"Cleared the condemned flag from {cleared} lodging building(s) after load.");
+                Mod.Log.Info(
+                    $"Cleared the condemned flag from {cleared} lodging building(s) after load"
+                    + (kept > 0 ? $"; {kept} left condemned, as the zoning under them does not match." : "."));
             }
+        }
+
+        /// <summary>A zone block, read once for <see cref="WouldPassZoneCheck"/>.</summary>
+        private struct ZoneBlock
+        {
+            public Entity m_Entity;
+            public Block m_Block;
+            public ValidArea m_ValidArea;
+            public Colossal.Mathematics.Bounds2 m_Bounds;
+        }
+
+        /// <summary>
+        /// Every zone block with its valid area and bounds. Read from the entities rather than
+        /// through Game.Zones.SearchSystem's tree, which is only rebuilt after a load on that
+        /// system's first update, after this runs.
+        /// </summary>
+        private List<ZoneBlock> CollectZoneBlocks()
+        {
+            List<ZoneBlock> result = new List<ZoneBlock>();
+            NativeArray<Entity> entities = m_BlockQuery.ToEntityArray(Allocator.Temp);
+
+            try
+            {
+                for (int i = 0; i < entities.Length; i++)
+                {
+                    if (!EntityManager.HasComponent<ValidArea>(entities[i]))
+                    {
+                        continue;
+                    }
+
+                    Block block = EntityManager.GetComponentData<Block>(entities[i]);
+
+                    result.Add(new ZoneBlock
+                    {
+                        m_Entity = entities[i],
+                        m_Block = block,
+                        m_ValidArea = EntityManager.GetComponentData<ValidArea>(entities[i]),
+                        m_Bounds = ZoneUtils.CalculateBounds(block)
+                    });
+                }
+            }
+            finally
+            {
+                entities.Dispose();
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Whether ZoneCheckSystem would find this building valid if it looked now: the same test
+        /// as CheckBuildingZonesJob.Execute, ValidateAttachedParent and ValidateZoneBlocks
+        /// (ZoneCheckSystem:284-364), reproduced on the main thread for the handful of condemned
+        /// lodging buildings a load finds. Every cell of the lot must be a visible cell of the
+        /// zone the building's prefab names, and the lot must touch a road.
+        ///
+        /// A building ZoneCheckSystem never judges, because it is not spawnable or is placed by
+        /// hand (FindSpawnableBuildingsJob, :49-52), cannot have been condemned by a zone mismatch,
+        /// so it is treated as passing.
+        /// </summary>
+        private bool WouldPassZoneCheck(Entity building, Entity prefab, List<ZoneBlock> blocks)
+        {
+            if (!EntityManager.HasComponent<SpawnableBuildingData>(prefab)
+                || EntityManager.HasComponent<PlaceableZonedBuildingData>(prefab))
+            {
+                return true;
+            }
+
+            if (!EntityManager.HasComponent<BuildingData>(prefab)
+                || !EntityManager.HasComponent<Game.Objects.Transform>(building))
+            {
+                return false;
+            }
+
+            SpawnableBuildingData spawnable = EntityManager.GetComponentData<SpawnableBuildingData>(prefab);
+
+            // ValidateAttachedParent: a building attached to a placeholder of the same zone.
+            if (EntityManager.HasComponent<Game.Objects.Attached>(building))
+            {
+                Entity parent = EntityManager.GetComponentData<Game.Objects.Attached>(building).m_Parent;
+
+                if (parent != Entity.Null
+                    && EntityManager.HasComponent<PrefabRef>(parent))
+                {
+                    Entity parentPrefab = EntityManager.GetComponentData<PrefabRef>(parent).m_Prefab;
+
+                    if (EntityManager.HasComponent<PlaceholderBuildingData>(parentPrefab)
+                        && EntityManager.GetComponentData<PlaceholderBuildingData>(parentPrefab).m_ZonePrefab
+                           == spawnable.m_ZonePrefab)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            // ValidateZoneBlocks. A zone prefab that resolves to nothing leaves the type at None,
+            // as the game's TryGetComponent does.
+            ZoneType zoneType = default;
+
+            if (spawnable.m_ZonePrefab != Entity.Null && EntityManager.HasComponent<ZoneData>(spawnable.m_ZonePrefab))
+            {
+                zoneType = EntityManager.GetComponentData<ZoneData>(spawnable.m_ZonePrefab).m_ZoneType;
+
+                if (!zoneType.Equals(ZoneType.None)
+                    && !EntityManager.IsComponentEnabled<PrefabData>(spawnable.m_ZonePrefab))
+                {
+                    return false;
+                }
+            }
+
+            int2 lotSize = EntityManager.GetComponentData<BuildingData>(prefab).m_LotSize;
+            Game.Objects.Transform transform = EntityManager.GetComponentData<Game.Objects.Transform>(building);
+
+            float2 right = math.rotate(transform.m_Rotation, new float3(8f, 0f, 0f)).xz;
+            float2 forward = math.rotate(transform.m_Rotation, new float3(0f, 0f, 8f)).xz;
+            float2 halfWidth = right * (lotSize.x * 0.5f - 0.5f);
+            float2 halfDepth = forward * (lotSize.y * 0.5f - 0.5f);
+            float2 extent = math.abs(halfDepth) + math.abs(halfWidth);
+            Colossal.Mathematics.Bounds2 bounds = new Colossal.Mathematics.Bounds2(
+                transform.m_Position.xz - extent, transform.m_Position.xz + extent);
+            float2 start = transform.m_Position.xz + halfDepth + halfWidth;
+
+            bool[] validated = new bool[lotSize.x * lotSize.y];
+            CellFlags directions = CellFlags.None;
+            Block target = new Block { m_Direction = forward };
+
+            foreach (ZoneBlock zoneBlock in blocks)
+            {
+                if (!Colossal.Mathematics.MathUtils.Intersect(zoneBlock.m_Bounds, bounds))
+                {
+                    continue;
+                }
+
+                ValidArea validArea = zoneBlock.m_ValidArea;
+
+                if (validArea.m_Area.y <= validArea.m_Area.x)
+                {
+                    continue;
+                }
+
+                Block block = zoneBlock.m_Block;
+                DynamicBuffer<Cell> cells = EntityManager.GetBuffer<Cell>(zoneBlock.m_Entity, isReadOnly: true);
+                float2 rowStart = start;
+
+                for (int y = 0; y < lotSize.y; y++)
+                {
+                    float2 position = rowStart;
+
+                    for (int x = 0; x < lotSize.x; x++)
+                    {
+                        int2 cellIndex = ZoneUtils.GetCellIndex(block, position);
+
+                        if (math.all((cellIndex >= validArea.m_Area.xz) & (cellIndex < validArea.m_Area.yw)))
+                        {
+                            Cell cell = cells[cellIndex.y * block.m_Size.x + cellIndex.x];
+
+                            if ((cell.m_State & CellFlags.Visible) != CellFlags.None && cell.m_Zone.Equals(zoneType))
+                            {
+                                validated[y * lotSize.x + x] = true;
+
+                                if ((cell.m_State & (CellFlags.Roadside | CellFlags.RoadLeft | CellFlags.RoadRight | CellFlags.RoadBack)) != CellFlags.None)
+                                {
+                                    CellFlags roadDirection = ZoneUtils.GetRoadDirection(target, block, cell.m_State);
+                                    int2 lotCell = new int2(x, y);
+                                    int4 edges = math.select(
+                                        new int4(0), new int4(512, 4, 1024, 2048),
+                                        new bool4(lotCell == 0, lotCell == lotSize - 1));
+                                    directions |= (CellFlags)((uint)roadDirection & (uint)(ushort)math.csum(edges));
+                                }
+                            }
+                        }
+
+                        position -= right;
+                    }
+
+                    rowStart -= forward;
+                }
+            }
+
+            if ((directions & CellFlags.Roadside) == CellFlags.None)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < validated.Length; i++)
+            {
+                if (!validated[i])
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         /// <summary>

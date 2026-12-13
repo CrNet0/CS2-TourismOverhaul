@@ -2,11 +2,13 @@ using Game;
 using Game.Buildings;
 using Game.Common;
 using Game.Companies;
+using Game.Economy;
+using Game.Simulation;
 using Game.Tools;
 using Unity.Burst;
+using Unity.Burst.Intrinsics;
 using Unity.Collections;
 using Unity.Entities;
-using Unity.Jobs;
 using Unity.Mathematics;
 
 namespace TourismOverhaul.Systems
@@ -14,10 +16,10 @@ namespace TourismOverhaul.Systems
     /// <summary>
     /// Puts a floor under the "lack of resources" efficiency penalty for hotels.
     ///
-    /// ProcessingCompanySystem treats an empty larder as all or nothing (:198):
+    /// ProcessingCompanySystem treats an empty larder as all or nothing (:205):
     ///
     ///     BuildingUtils.SetEfficiencyFactor(bufferData, EfficiencyFactor.LackResources,
-    ///                                       (num != 0) ? 1 : 0);
+    ///                                       (!flag4) ? 1 : 0);
     ///
     /// A zero multiplier drops the building to 0% efficiency, so a hotel that runs out of food
     /// stops serving guests entirely, earns nothing, and folds — while still paying its staff. It
@@ -31,23 +33,18 @@ namespace TourismOverhaul.Systems
     /// </summary>
     public partial class HotelEfficiencyFloorSystem : GameSystemBase
     {
+        private SimulationSystem m_SimulationSystem;
         private EntityQuery m_HotelQuery;
 
         // Applying the floor writes each hotel's Efficiency buffer, and a write has to wait for every
         // job still reading or writing that buffer, which on the main thread was 6-10 ms per update
-        // against almost no work. The same pass now runs as a Burst job scheduled after them, still
+        // against almost no work. The same pass runs as a Burst job scheduled after them, still
         // straight after ProcessingCompanySystem's job that writes the zero, and ahead of any later
         // reader, which the job system orders behind it.
         private EntityStorageInfoLookup m_Entities;
-        private ComponentLookup<PropertyRenter> m_PropertyRenters;
+        private SharedComponentTypeHandle<UpdateFrame> m_UpdateFrameType;
+        private ComponentTypeHandle<PropertyRenter> m_PropertyRenterType;
         private BufferLookup<Efficiency> m_EfficiencyBuffers;
-
-        /// <summary>Hotels the last job raised to the floor.</summary>
-        private NativeReference<int> m_Supported;
-        private JobHandle m_LastJob;
-
-        /// <summary>Hotels currently held above the floor, as of the last pass. For diagnostics.</summary>
-        public int HotelsSupported { get; private set; }
 
         /// <summary>
         /// Matches ProcessingCompanySystem exactly: 262144 / (kCompanyUpdatesPerDay * 16), which is
@@ -64,80 +61,78 @@ namespace TourismOverhaul.Systems
         {
             base.OnCreate();
 
+            m_SimulationSystem = World.GetOrCreateSystemManaged<SimulationSystem>();
             m_Entities = GetEntityStorageInfoLookup();
-            m_PropertyRenters = GetComponentLookup<PropertyRenter>(isReadOnly: true);
+            m_UpdateFrameType = GetSharedComponentTypeHandle<UpdateFrame>();
+            m_PropertyRenterType = GetComponentTypeHandle<PropertyRenter>(isReadOnly: true);
             // Read-write: the floor is applied by writing into this buffer (BuildingUtils.SetEfficiencyFactor).
             m_EfficiencyBuffers = GetBufferLookup<Efficiency>(isReadOnly: false);
-            m_Supported = new NativeReference<int>(Allocator.Persistent);
             m_HotelQuery = GetEntityQuery(
                 ComponentType.ReadOnly<LodgingProvider>(),
                 ComponentType.ReadOnly<PropertyRenter>(),
+                ComponentType.ReadOnly<UpdateFrame>(),
                 ComponentType.Exclude<Deleted>(),
                 ComponentType.Exclude<Temp>());
         }
 
-        protected override void OnDestroy()
-        {
-            m_LastJob.Complete();
-            m_Supported.Dispose();
-            base.OnDestroy();
-        }
-
         protected override void OnUpdate()
         {
-            // Finished 64 frames ago; this only reads its count.
-            m_LastJob.Complete();
-            HotelsSupported = m_Supported.Value;
-
             TourismOverhaulSetting settings = Mod.Settings;
 
             if (settings == null || !settings.EnableHotelEfficiencyFloor || m_HotelQuery.IsEmptyIgnoreFilter)
             {
-                HotelsSupported = 0;
-                m_Supported.Value = 0;
                 return;
             }
 
             m_Entities.Update(this);
-            m_PropertyRenters.Update(this);
+            m_UpdateFrameType.Update(this);
+            m_PropertyRenterType.Update(this);
             m_EfficiencyBuffers.Update(this);
 
-            NativeList<Entity> hotels = m_HotelQuery.ToEntityListAsync(Allocator.TempJob, out JobHandle hotelsReady);
+            // Only the slot ProcessingCompanySystem has just processed. Each pass it writes the
+            // factor for one sixteenth of companies, the chunks whose UpdateFrame matches this same
+            // calculation (ProcessingCompanySystem:553, skipping the rest at :122), and nothing else
+            // in the game writes LackResources. This system runs straight after it in the same
+            // frame, so the frame index, and with it the slot, is the one it used. Every other hotel
+            // still holds the floor written when its own slot last came round.
+            uint updateFrame = SimulationUtils.GetUpdateFrame(
+                m_SimulationSystem.frameIndex, EconomyUtils.kCompanyUpdatesPerDay, 16);
 
-            JobHandle job = new FloorJob
+            Dependency = new FloorJob
             {
-                m_Hotels = hotels,
+                m_UpdateFrameIndex = updateFrame,
                 // A setting of 50 means "worst case 50% efficiency", i.e. a -50% penalty rather than
                 // the -100% the base game applies.
                 m_Floor = math.clamp(settings.HotelEfficiencyFloor, 0, 100) / 100f,
                 m_Entities = m_Entities,
-                m_PropertyRenters = m_PropertyRenters,
+                m_UpdateFrameType = m_UpdateFrameType,
+                m_PropertyRenterType = m_PropertyRenterType,
                 m_EfficiencyBuffers = m_EfficiencyBuffers,
-                m_Supported = m_Supported,
-            }.Schedule(JobHandle.CombineDependencies(Dependency, hotelsReady));
-
-            hotels.Dispose(job);
-            m_LastJob = job;
-            Dependency = job;
+            }.Schedule(m_HotelQuery, Dependency);
         }
 
         [BurstCompile]
-        private struct FloorJob : IJob
+        private struct FloorJob : IJobChunk
         {
-            [ReadOnly] public NativeList<Entity> m_Hotels;
+            public uint m_UpdateFrameIndex;
             public float m_Floor;
             [ReadOnly] public EntityStorageInfoLookup m_Entities;
-            [ReadOnly] public ComponentLookup<PropertyRenter> m_PropertyRenters;
+            [ReadOnly] public SharedComponentTypeHandle<UpdateFrame> m_UpdateFrameType;
+            [ReadOnly] public ComponentTypeHandle<PropertyRenter> m_PropertyRenterType;
             public BufferLookup<Efficiency> m_EfficiencyBuffers;
-            public NativeReference<int> m_Supported;
 
-            public void Execute()
+            public void Execute(in ArchetypeChunk chunk, int unfilteredChunkIndex, bool useEnabledMask, in v128 chunkEnabledMask)
             {
-                int supported = 0;
-
-                for (int i = 0; i < m_Hotels.Length; i++)
+                if (chunk.GetSharedComponent(m_UpdateFrameType).m_Index != m_UpdateFrameIndex)
                 {
-                    Entity property = m_PropertyRenters[m_Hotels[i]].m_Property;
+                    return;
+                }
+
+                NativeArray<PropertyRenter> renters = chunk.GetNativeArray(ref m_PropertyRenterType);
+
+                for (int i = 0; i < chunk.Count; i++)
+                {
+                    Entity property = renters[i].m_Property;
 
                     if (property == Entity.Null
                         || !m_Entities.Exists(property)
@@ -159,14 +154,11 @@ namespace TourismOverhaul.Systems
                         {
                             BuildingUtils.SetEfficiencyFactor(
                                 efficiencies, EfficiencyFactor.LackResources, m_Floor);
-                            supported++;
                         }
 
                         break;
                     }
                 }
-
-                m_Supported.Value = supported;
             }
         }
     }
