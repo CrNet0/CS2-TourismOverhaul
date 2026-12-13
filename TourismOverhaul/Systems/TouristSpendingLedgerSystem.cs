@@ -73,7 +73,10 @@ namespace TourismOverhaul.Systems
         private EntityQuery m_LedgerQuery;
         private TouristDemandSystem m_DemandSystem;
 
-        /// <summary>Last balance and the frame it was taken, per household.</summary>
+        /// <summary>
+        /// Last balance and the signals carried forward with it, per household. Entries for
+        /// households that no longer exist are dropped once per sweep (SampleJob.ForgetDeparted).
+        /// </summary>
         private NativeHashMap<Entity, int2> m_LastSample;
 
         private HotelCapacitySystem m_HotelSystem;
@@ -130,9 +133,6 @@ namespace TourismOverhaul.Systems
         /// rather than hiding inside a category that sounds like an answer.
         /// </summary>
         public long Other => UseCompleteMonth ? m_LastOther : m_Other;
-
-        /// <summary>Everything above.</summary>
-        public long Total => Lodging + Goods + Fares + Leisure + Other;
 
         /// <summary>
         /// Times a household was seen mid-purchase, and times a ride was charged. For diagnostics.
@@ -553,7 +553,37 @@ namespace TourismOverhaul.Systems
                 }
 
                 // Wrap when the sweep reaches the end, so every household is visited in turn.
-                m_Results[(int)Result.Cursor] = taken < kMaxPerUpdate ? 0 : m_Cursor + taken;
+                bool wrapped = taken < kMaxPerUpdate;
+                m_Results[(int)Result.Cursor] = wrapped ? 0 : m_Cursor + taken;
+
+                if (wrapped)
+                {
+                    ForgetDeparted();
+                }
+            }
+
+            /// <summary>
+            /// Drops the samples of households that no longer exist, once per full sweep.
+            ///
+            /// Without this the map kept an entry for every tourist household seen since load, so it
+            /// grew for the whole session. A destroyed entity can never be sampled again: if its
+            /// index is reused the new entity has a different version, so a different key. Removing
+            /// those entries therefore changes no figure, only the memory they held. Once per sweep
+            /// is enough to keep the map at roughly the number of households alive.
+            /// </summary>
+            private void ForgetDeparted()
+            {
+                NativeArray<Entity> keys = m_LastSample.GetKeyArray(Allocator.Temp);
+
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    if (!m_Entities.Exists(keys[i]))
+                    {
+                        m_LastSample.Remove(keys[i]);
+                    }
+                }
+
+                keys.Dispose();
             }
 
             private void Sample(Entity household)

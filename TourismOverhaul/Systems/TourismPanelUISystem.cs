@@ -1,12 +1,7 @@
+using Colossal.Serialization.Entities;
 using Colossal.UI.Binding;
 using Game;
-using Game.Buildings;
-using Game.Common;
-using Game.Companies;
-using Game.Tools;
 using Game.UI;
-using Unity.Collections;
-using Unity.Entities;
 
 namespace TourismOverhaul.Systems
 {
@@ -20,10 +15,22 @@ namespace TourismOverhaul.Systems
     /// module regardless; this system makes sure the data is there for it to read.
     ///
     /// Bindings are published under a separate group so nothing collides with the native ones.
+    ///
+    /// Every figure here is already computed by another system, so this only copies values. It
+    /// runs in the UIUpdate phase, and UpdateSystem.Update(phase) updates every system in that
+    /// phase on every rendered frame without consulting GetUpdateInterval, so an interval override
+    /// would do nothing. The figures are throttled with a <see cref="UIUpdateState"/> instead, the
+    /// way the game's own info view systems do it, and skipped while no panel is listening.
     /// </summary>
     public partial class TourismPanelUISystem : UISystemBase
     {
         private const string kGroup = "tourismOverhaul";
+
+        /// <summary>
+        /// Simulation frames between refreshes of the figures. 262144 frames make an in-game day,
+        /// so 512 keeps the panel current without copying the same values every frame.
+        /// </summary>
+        private const int kUpdateInterval = 512;
 
         private ValueBinding<int> m_CitizensAway;
         private ValueBinding<int> m_CurrentTourists;
@@ -52,19 +59,49 @@ namespace TourismOverhaul.Systems
         /// internally; reaching that binding through the module registry failed twice, first for
         /// the wrong call signature and then with "activeInfoview is not defined". ToolSystem knows
         /// the answer directly, so ask it rather than continuing to guess at the UI plumbing.
+        ///
+        /// Refreshed every frame rather than on the figures' cadence: it decides whether the
+        /// finance panel shows at all, the simulation frame does not advance while paused, and
+        /// the check itself is a single comparison.
         /// </summary>
         private ValueBinding<bool> m_FinanceViewActive;
 
         private Game.Tools.ToolSystem m_ToolSystem;
 
-        private EntityQuery m_HotelQuery;
-
         private ResidentTravelSystem m_ResidentTravelSystem;
         private TouristDemandSystem m_DemandSystem;
 
-        // 262144 frames per in-game day; 512 keeps the panel responsive without cost, since most
-        // values here are already computed by another system.
-        public override int GetUpdateInterval(SystemUpdatePhase phase) => 512;
+        private UIUpdateState m_UpdateState;
+
+        /// <summary>
+        /// Whether a panel was listening on the previous frame, so the figures are refreshed the
+        /// moment one opens rather than up to <see cref="kUpdateInterval"/> frames later.
+        /// </summary>
+        private bool m_WasActive;
+
+        /// <summary>In-game only, as the native info view systems are (InfoviewUISystemBase).</summary>
+        public override GameMode gameMode => GameMode.Game;
+
+        /// <summary>
+        /// Whether any panel is subscribed to the figures. Only the Tourism panel and the Tourism
+        /// Finance panel read them, so with both closed there is nothing to publish;
+        /// TourismInfoviewUISystem gates on its own bindings the same way.
+        /// </summary>
+        private bool Active =>
+            m_CitizensAway.active
+            || m_CurrentTourists.active
+            || m_TargetTourists.active
+            || m_HotelRoomsFree.active
+            || m_HotelRoomsTotal.active
+            || m_ArrivalsRoad.active
+            || m_ArrivalsTrain.active
+            || m_ArrivalsAir.active
+            || m_ArrivalsShip.active
+            || m_SpentLodging.active
+            || m_SpentGoods.active
+            || m_SpentFares.active
+            || m_SpentLeisure.active
+            || m_SpentOther.active;
 
         protected override void OnCreate()
         {
@@ -72,15 +109,6 @@ namespace TourismOverhaul.Systems
 
             m_ResidentTravelSystem = World.GetOrCreateSystemManaged<ResidentTravelSystem>();
             m_DemandSystem = World.GetOrCreateSystemManaged<TouristDemandSystem>();
-
-            // Mirrors TourismInfoviewUISystem.m_HotelQuery (:121) — lodging companies renting a
-            // property, which is what LodgingProviderSystem maintains m_FreeRooms for.
-            m_HotelQuery = GetEntityQuery(
-                ComponentType.ReadOnly<LodgingProvider>(),
-                ComponentType.ReadOnly<PropertyRenter>(),
-                ComponentType.ReadOnly<Renter>(),
-                ComponentType.Exclude<Deleted>(),
-                ComponentType.Exclude<Temp>());
 
             AddBinding(m_CitizensAway = new ValueBinding<int>(kGroup, "citizensAway", 0));
             AddBinding(m_CurrentTourists = new ValueBinding<int>(kGroup, "currentTourists", 0));
@@ -103,19 +131,54 @@ namespace TourismOverhaul.Systems
 
             m_ToolSystem = World.GetOrCreateSystemManaged<Game.Tools.ToolSystem>();
             AddBinding(m_FinanceViewActive = new ValueBinding<bool>(kGroup, "financeViewActive", false));
+
+            m_UpdateState = UIUpdateState.Create(World, kUpdateInterval);
+        }
+
+        protected override void OnGameLoaded(Context serializationContext)
+        {
+            base.OnGameLoaded(serializationContext);
+
+            // A different city: publish its figures straight away rather than the last one's.
+            m_UpdateState.ForceUpdate();
         }
 
         protected override void OnUpdate()
         {
             base.OnUpdate();
 
+            // Matched by name, which TourismFinanceViewSystem owns, rather than by the prefab object,
+            // so this needs no reference to the view and cannot hold a stale one.
+            m_FinanceViewActive.Update(
+                m_ToolSystem != null
+                && m_ToolSystem.activeInfoview != null
+                && m_ToolSystem.activeInfoview.name == TourismFinanceViewSystem.kViewName);
+
+            bool active = Active;
+
+            if (active && !m_WasActive)
+            {
+                m_UpdateState.ForceUpdate();
+            }
+
+            m_WasActive = active;
+
+            if (!active || !m_UpdateState.Advance())
+            {
+                return;
+            }
+
             m_CitizensAway.Update(m_ResidentTravelSystem != null ? m_ResidentTravelSystem.CitizensAway : 0);
             m_CurrentTourists.Update(m_DemandSystem != null ? m_DemandSystem.CurrentTourists : 0);
             m_TargetTourists.Update(m_DemandSystem != null ? m_DemandSystem.TargetTourists : 0);
 
-            CountRooms(out int free, out int total);
-            m_HotelRoomsFree.Update(free);
-            m_HotelRoomsTotal.Update(total);
+            // TouristDemandSystem's own room count, at most 256 frames old: total is free rooms plus
+            // renters, so free is total less occupied. The same sums this system used to walk every
+            // lodging chunk for, with two sync points, on every frame.
+            int roomsTotal = m_DemandSystem != null ? m_DemandSystem.RoomsTotal : 0;
+            int roomsOccupied = m_DemandSystem != null ? m_DemandSystem.RoomsOccupied : 0;
+            m_HotelRoomsFree.Update(roomsTotal - roomsOccupied);
+            m_HotelRoomsTotal.Update(roomsTotal);
 
             // (road, train, air, ship), in citizens, over the last full calendar month.
             Unity.Mathematics.int4 arrivals = m_DemandSystem != null
@@ -129,12 +192,6 @@ namespace TourismOverhaul.Systems
 
             // Clamped into int for the binding: a month's spending in a large city fits easily,
             // and the panel formats it as money rather than showing raw precision.
-            // Matched by name rather than entity, so it survives the prefab being recreated on load.
-            m_FinanceViewActive.Update(
-                m_ToolSystem != null
-                && m_ToolSystem.activeInfoview != null
-                && m_ToolSystem.activeInfoview.name == "TourismOverhaul Finance");
-
             if (m_LedgerSystem != null)
             {
                 m_SpentLodging.Update(Clamp(m_LedgerSystem.Lodging));
@@ -148,60 +205,6 @@ namespace TourismOverhaul.Systems
         private static int Clamp(long value)
         {
             return value > int.MaxValue ? int.MaxValue : (int)value;
-        }
-
-        /// <summary>
-        /// Free and total hotel rooms across the city.
-        ///
-        /// Occupancy is the Renter buffer length, and LodgingProvider.m_FreeRooms is what the
-        /// lodging system publishes as remaining capacity — the same field the pathfinder scores
-        /// hotels by. Total is therefore occupied + free, which also picks up any room multiplier
-        /// HotelCapacitySystem has applied without having to recompute it here.
-        ///
-        /// Note m_FreeRooms is refreshed per UpdateFrame shard rather than every tick, so this
-        /// figure lags the true value slightly.
-        /// </summary>
-        private void CountRooms(out int free, out int total)
-        {
-            // Chunk and lookup data read on the main thread is not waited for automatically, and
-            // the game's jobs and this mod's own (rebooking, room reclaim, the cruise sweep) write
-            // these, so wait for exactly those writers before reading.
-            EntityManager.CompleteDependencyBeforeRO<LodgingProvider>();
-            EntityManager.CompleteDependencyBeforeRO<Renter>();
-
-            free = 0;
-            total = 0;
-
-            ComponentTypeHandle<LodgingProvider> providerHandle =
-                GetComponentTypeHandle<LodgingProvider>(isReadOnly: true);
-            BufferTypeHandle<Renter> renterHandle = GetBufferTypeHandle<Renter>(isReadOnly: true);
-
-            NativeArray<ArchetypeChunk> chunks = m_HotelQuery.ToArchetypeChunkArray(Allocator.Temp);
-            try
-            {
-                for (int c = 0; c < chunks.Length; c++)
-                {
-                    ArchetypeChunk chunk = chunks[c];
-                    NativeArray<LodgingProvider> providers = chunk.GetNativeArray(ref providerHandle);
-                    BufferAccessor<Renter> renters = chunk.GetBufferAccessor(ref renterHandle);
-
-                    for (int i = 0; i < chunk.Count; i++)
-                    {
-                        int freeRooms = providers[i].m_FreeRooms;
-                        if (freeRooms < 0)
-                        {
-                            freeRooms = 0;
-                        }
-
-                        free += freeRooms;
-                        total += freeRooms + renters[i].Length;
-                    }
-                }
-            }
-            finally
-            {
-                chunks.Dispose();
-            }
         }
     }
 }

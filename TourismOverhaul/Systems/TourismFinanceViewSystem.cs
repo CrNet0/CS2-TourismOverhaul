@@ -24,7 +24,11 @@ namespace TourismOverhaul.Systems
     /// </summary>
     public partial class TourismFinanceViewSystem : GameSystemBase
     {
-        private const string kViewName = "TourismOverhaul Finance";
+        /// <summary>
+        /// The view's prefab name. TourismPanelUISystem compares the active view against it, and
+        /// the frontend's FINANCE_VIEW and the locale keys must match it too.
+        /// </summary>
+        internal const string kViewName = "TourismOverhaul Finance";
 
         /// <summary>The stock view this one is modelled on and sits beside.</summary>
         private const string kTemplateName = "Tourism";
@@ -38,7 +42,8 @@ namespace TourismOverhaul.Systems
         private PrefabSystem m_PrefabSystem;
         private bool m_Created;
 
-        // The work happens once, during load.
+        // The work happens once, during load; the update is only a fallback, and stands down once
+        // the view exists.
         public override int GetUpdateInterval(SystemUpdatePhase phase) => 4096;
 
         protected override void OnCreate()
@@ -54,6 +59,7 @@ namespace TourismOverhaul.Systems
 
             // Info views are read during load, so this has to exist before then.
             CreateView();
+            StandDownOnceCreated();
         }
 
         protected override void OnUpdate()
@@ -63,6 +69,24 @@ namespace TourismOverhaul.Systems
             {
                 CreateView();
             }
+
+            StandDownOnceCreated();
+        }
+
+        /// <summary>
+        /// Disables the system once the view exists, and keeps it running until then.
+        ///
+        /// The view is made once per session, not once per city. PrefabSystem only removes a
+        /// prefab when its asset is removed (GameManager and MenuUISystem's asset-change handlers),
+        /// so loading another city keeps it, and <see cref="m_Created"/> already made every later
+        /// call a no-op. The update was only ever there as a fallback for a template missing at
+        /// preload. Preload is raised by GameManager's event rather than by the update loop, so it
+        /// reaches this system whether or not it is enabled, and every load still tries again
+        /// until the view has been made.
+        /// </summary>
+        private void StandDownOnceCreated()
+        {
+            Enabled = !m_Created;
         }
 
         private void CreateView()
