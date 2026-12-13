@@ -4,6 +4,7 @@ using Game.Buildings;
 using Game.Citizens;
 using Game.Common;
 using Game.Companies;
+using Game.Events;
 using Game.Pathfind;
 using Game.Prefabs;
 using Game.Simulation;
@@ -106,15 +107,31 @@ namespace TourismOverhaul.Systems
         private const int kMaxPerUpdate = 2048;
 
         private EntityQuery m_SeekerQuery;
-        private EntityQuery m_OutsideConnectionQuery;
         private ComponentTypeSet m_PathfindTypes;
 
         private EndFrameBarrier m_EndFrameBarrier;
         private PathfindSetupSystem m_PathfindSetupSystem;
+        private AddMeetingSystem m_AddMeetingSystem;
         private TouristFindTargetSystem m_NativeSystem;
 
-        /// <summary>Attempts made per household, so retries can be bounded.</summary>
+        /// <summary>The outside connections, where each lets arrivals in; see ArrivalConnectionCache.</summary>
+        private ArrivalConnectionCache m_Connections;
+
+        /// <summary>The table version the entry-stop line was last built from.</summary>
+        private int m_LoggedConnectionsVersion = -1;
+
+        /// <summary>
+        /// Attempts made per household, so retries can be bounded.
+        ///
+        /// A household leaves this when it finds a target or gives up, but not when it stops
+        /// seeking any other way — deleted, sent away, or given a hotel by another system between
+        /// attempts. Those entries are pruned once a day, and sooner if the map passes
+        /// <see cref="kAttemptsPruneSize"/>.
+        /// </summary>
         private NativeHashMap<Entity, int> m_Attempts;
+
+        /// <summary>Entries in m_Attempts past which departed households are pruned at once.</summary>
+        private const int kAttemptsPruneSize = 4096;
 
         private bool m_NativeDisabled;
 
@@ -125,6 +142,9 @@ namespace TourismOverhaul.Systems
         private BufferLookup<Renter> m_Renters;
         private ComponentLookup<LodgingProvider> m_LodgingProviders;
         private ComponentLookup<TouristHousehold> m_TouristHouseholds;
+        private ComponentLookup<PropertyRenter> m_PropertyRenters;
+        private ComponentLookup<Building> m_Buildings;
+        private ComponentLookup<Game.Objects.Transform> m_Transforms;
 
         /// <summary>
         /// Written by the last update's job, indexed by the k-constants below: targets found,
@@ -157,6 +177,10 @@ namespace TourismOverhaul.Systems
             public float3 m_Position;
         }
 
+        /// <summary>
+        /// Hotel companies renting a building, the ones CitizenPathfindSetup's tourist search
+        /// would offer. Whether the building is active, and where it stands, is read in the job.
+        /// </summary>
         private EntityQuery m_HotelQuery;
 
         /// <summary>The entry-stop mapping last logged, so it is written only when it changes.</summary>
@@ -191,7 +215,9 @@ namespace TourismOverhaul.Systems
 
             m_EndFrameBarrier = World.GetOrCreateSystemManaged<EndFrameBarrier>();
             m_PathfindSetupSystem = World.GetOrCreateSystemManaged<PathfindSetupSystem>();
+            m_AddMeetingSystem = World.GetOrCreateSystemManaged<AddMeetingSystem>();
             m_NativeSystem = World.GetOrCreateSystemManaged<TouristFindTargetSystem>();
+            m_Connections = World.GetOrCreateSystemManaged<ArrivalConnectionCache>();
 
             m_PathfindTypes = new ComponentTypeSet(ComponentType.ReadWrite<PathInformation>());
             m_Attempts = new NativeHashMap<Entity, int>(1024, Allocator.Persistent);
@@ -214,6 +240,9 @@ namespace TourismOverhaul.Systems
             m_Renters = GetBufferLookup<Renter>(isReadOnly: false);
             m_LodgingProviders = GetComponentLookup<LodgingProvider>(isReadOnly: false);
             m_TouristHouseholds = GetComponentLookup<TouristHousehold>(isReadOnly: false);
+            m_PropertyRenters = GetComponentLookup<PropertyRenter>(isReadOnly: true);
+            m_Buildings = GetComponentLookup<Building>(isReadOnly: true);
+            m_Transforms = GetComponentLookup<Game.Objects.Transform>(isReadOnly: true);
 
             // Cruise passengers are excluded outright, and this is the fix for them going to hotels
             // rather than another attempt to undo it afterwards.
@@ -227,13 +256,6 @@ namespace TourismOverhaul.Systems
             //
             // A cruise passenger sleeps aboard and their lodging is settled the moment they come
             // ashore, so there is never a reason for this search to consider them.
-            m_OutsideConnectionQuery = GetEntityQuery(
-                ComponentType.ReadOnly<Game.Objects.OutsideConnection>(),
-                ComponentType.Exclude<Game.Objects.ElectricityOutsideConnection>(),
-                ComponentType.Exclude<Game.Objects.WaterPipeOutsideConnection>(),
-                ComponentType.Exclude<Game.Common.Deleted>(),
-                ComponentType.Exclude<Game.Tools.Temp>());
-
             m_SeekerQuery = GetEntityQuery(
                 ComponentType.ReadWrite<TouristHousehold>(),
                 ComponentType.ReadWrite<LodgingSeeker>(),
@@ -313,6 +335,11 @@ namespace TourismOverhaul.Systems
             {
                 m_UpdatesSinceLog = 0;
                 LogDailySummary();
+                PruneAttempts();
+            }
+            else if (m_Attempts.Count > kAttemptsPruneSize)
+            {
+                PruneAttempts();
             }
 
             TourismOverhaulSetting settings = Mod.Settings;
@@ -337,18 +364,28 @@ namespace TourismOverhaul.Systems
             m_LodgingProviders.Update(this);
             m_TouristHouseholds.Update(this);
             m_OwnedVehicles.Update(this);
+            m_PropertyRenters.Update(this);
+            m_Buildings.Update(this);
+            m_Transforms.Update(this);
 
             NativeList<Entity> seekers = m_SeekerQuery.ToEntityListAsync(Allocator.TempJob, out JobHandle listed);
+            NativeList<Entity> hotelCompanies =
+                m_HotelQuery.ToEntityListAsync(Allocator.TempJob, out JobHandle hotelsListed);
             NativeParallelHashMap<Entity, Entity> entryStops =
                 CollectEntryStops(out NativeParallelHashMap<Entity, float3> entryPositions);
-            NativeList<HotelSlot> hotels = CollectHotels();
+            NativeQueue<AddMeetingSystem.AddMeeting> meetings =
+                m_AddMeetingSystem.GetMeetingQueue(out JobHandle meetingDeps);
 
             JobHandle job = new SearchJob
             {
                 m_Seekers = seekers,
                 m_EntryStops = entryStops,
                 m_EntryPositions = entryPositions,
-                m_Hotels = hotels,
+                m_HotelCompanies = hotelCompanies,
+                m_PropertyRenters = m_PropertyRenters,
+                m_Buildings = m_Buildings,
+                m_Transforms = m_Transforms,
+                m_Meetings = meetings,
                 m_PathInformation = m_PathInformation,
                 m_HouseholdCitizens = m_HouseholdCitizens,
                 m_CurrentBuildings = m_CurrentBuildings,
@@ -362,13 +399,16 @@ namespace TourismOverhaul.Systems
                 m_PathfindTypes = m_PathfindTypes,
                 m_CommandBuffer = m_EndFrameBarrier.CreateCommandBuffer(),
                 m_PathfindQueue = m_PathfindSetupSystem.GetQueue(this, 64),
-            }.Schedule(JobHandle.CombineDependencies(Dependency, listed));
+            }.Schedule(JobHandle.CombineDependencies(
+                JobHandle.CombineDependencies(Dependency, listed),
+                JobHandle.CombineDependencies(hotelsListed, meetingDeps)));
 
             seekers.Dispose(job);
+            hotelCompanies.Dispose(job);
             entryStops.Dispose(job);
             entryPositions.Dispose(job);
-            hotels.Dispose(job);
             m_PathfindSetupSystem.AddQueueWriter(job);
+            m_AddMeetingSystem.AddWriter(job);
             m_EndFrameBarrier.AddJobHandleForProducer(job);
             m_LastJob = job;
             Dependency = job;
@@ -377,13 +417,13 @@ namespace TourismOverhaul.Systems
         /// <summary>
         /// Each rail, air or sea connection mapped to the city-side stop of a line serving it — the
         /// place a visitor set down there really enters the city, and so where a search for them
-        /// has to start. See ArrivalConnections.CityEntryStop. A handful of connections, walked on
-        /// the main thread once per update.
+        /// has to start. See ArrivalConnections.CityEntryStop. Copied out of the shared
+        /// ArrivalConnectionCache, a handful of entries, into containers the job owns.
         /// </summary>
         private NativeParallelHashMap<Entity, Entity> CollectEntryStops(
             out NativeParallelHashMap<Entity, float3> entryPositions)
         {
-            NativeArray<Entity> connections = m_OutsideConnectionQuery.ToEntityArray(Allocator.Temp);
+            NativeArray<ArrivalConnectionCache.Entry> connections = m_Connections.GetEntries();
             NativeParallelHashMap<Entity, Entity> entryStops =
                 new NativeParallelHashMap<Entity, Entity>(math.max(1, connections.Length), Allocator.TempJob);
 
@@ -392,45 +432,65 @@ namespace TourismOverhaul.Systems
             entryPositions =
                 new NativeParallelHashMap<Entity, float3>(math.max(1, connections.Length), Allocator.TempJob);
 
-            // Sorted, so the line below is rewritten only when the connections change and not
-            // whenever the query hands them back in another order.
-            connections.Sort(new EntityIndexComparer());
+            for (int i = 0; i < connections.Length; i++)
+            {
+                ArrivalConnectionCache.Entry connection = connections[i];
 
+                // The cruise line's connection is left exactly as it was — its arrivals are the
+                // cruise complement, which CruiseVoyageSystem manages — so it gets neither a city
+                // stop to search from nor the nearest-hotel booking.
+                if (connection.m_ServesCruiseLine || connection.m_Usable == OutsideConnectionTransferType.None)
+                {
+                    continue;
+                }
+
+                if (connection.m_EntryStop != Entity.Null)
+                {
+                    entryStops.TryAdd(connection.m_Connection, connection.m_EntryStop);
+                }
+
+                if (connection.m_HasPosition)
+                {
+                    entryPositions.TryAdd(connection.m_Connection, connection.m_Position);
+                }
+            }
+
+            LogEntryStops(connections);
+            return entryStops;
+        }
+
+        /// <summary>
+        /// Logs where arrivals enter the city, when that changes. The line is built only when the
+        /// shared table has changed since it was last built, rather than every update, and written
+        /// only when it reads differently from the last one.
+        /// </summary>
+        private void LogEntryStops(NativeArray<ArrivalConnectionCache.Entry> connections)
+        {
+            if (m_Connections.Version == m_LoggedConnectionsVersion)
+            {
+                return;
+            }
+
+            m_LoggedConnectionsVersion = m_Connections.Version;
+
+            // The table is sorted by entity, so the line is the same whatever order the
+            // connections were found in.
             System.Text.StringBuilder described = new System.Text.StringBuilder();
 
             for (int i = 0; i < connections.Length; i++)
             {
-                // The cruise line's connection is left exactly as it was — its arrivals are the
-                // cruise complement, which CruiseVoyageSystem manages — so it gets neither a city
-                // stop to search from nor the nearest-hotel booking.
-                if (ServesCruiseLine(connections[i]))
+                ArrivalConnectionCache.Entry connection = connections[i];
+
+                if (connection.m_ServesCruiseLine || connection.m_Usable == OutsideConnectionTransferType.None)
                 {
                     continue;
-                }
-
-                OutsideConnectionTransferType usable = ArrivalConnections.UsableTypes(
-                    EntityManager, connections[i], out OutsideConnectionTransferType declared);
-
-                if (usable == OutsideConnectionTransferType.None)
-                {
-                    continue;
-                }
-
-                Entity stop = ArrivalConnections.CityEntryStop(EntityManager, connections[i]);
-
-                if (stop != Entity.Null)
-                {
-                    entryStops.TryAdd(connections[i], stop);
-                }
-
-                if (TryGetPosition(stop != Entity.Null ? stop : connections[i], out float3 position))
-                {
-                    entryPositions.TryAdd(connections[i], position);
                 }
 
                 described.Append(described.Length > 0 ? "; " : string.Empty)
-                    .Append($"{connections[i].Index} ({declared}) from ")
-                    .Append(stop != Entity.Null ? $"city stop {stop.Index}" : "itself");
+                    .Append($"{connection.m_Connection.Index} ({connection.m_Declared}) from ")
+                    .Append(connection.m_EntryStop != Entity.Null
+                        ? $"city stop {connection.m_EntryStop.Index}"
+                        : "itself");
             }
 
             string summary = described.ToString();
@@ -440,9 +500,30 @@ namespace TourismOverhaul.Systems
                 m_LastEntryStops = summary;
                 Mod.Log.Info($"Arrivals enter the city at: {summary}.");
             }
+        }
 
-            connections.Dispose();
-            return entryStops;
+        /// <summary>
+        /// Drops attempt counts for households that no longer exist. The job is complete when
+        /// this runs, so the map is safe to change.
+        /// </summary>
+        private void PruneAttempts()
+        {
+            if (m_Attempts.Count == 0)
+            {
+                return;
+            }
+
+            NativeArray<Entity> households = m_Attempts.GetKeyArray(Allocator.Temp);
+
+            for (int i = 0; i < households.Length; i++)
+            {
+                if (!EntityManager.Exists(households[i]))
+                {
+                    m_Attempts.Remove(households[i]);
+                }
+            }
+
+            households.Dispose();
         }
 
         /// <summary>
@@ -518,79 +599,23 @@ namespace TourismOverhaul.Systems
                 return $"building {place.Index}";
             }
 
-            OutsideConnectionTransferType usable = ArrivalConnections.UsableTypes(
-                EntityManager, place, out OutsideConnectionTransferType declared);
+            OutsideConnectionTransferType usable;
+            OutsideConnectionTransferType declared;
+
+            if (m_Connections.TryGetEntry(place, out ArrivalConnectionCache.Entry entry))
+            {
+                usable = entry.m_Usable;
+                declared = entry.m_Declared;
+            }
+            else
+            {
+                // Not in the shared table (a utility connection, say): worked out directly, once
+                // a day at most.
+                usable = ArrivalConnections.UsableTypes(EntityManager, place, out declared);
+            }
 
             return $"connection {place.Index} ({declared}, "
                    + (usable == OutsideConnectionTransferType.None ? "unserved" : "served") + ")";
-        }
-
-        /// <summary>
-        /// Where an entry point stands. A rail stop or an object connection carries a Transform; a
-        /// road connection is a road node at the map edge and carries its position on the Node
-        /// instead — reading only the Transform left every road arrival out of the booking.
-        /// </summary>
-        private bool TryGetPosition(Entity entity, out float3 position)
-        {
-            if (EntityManager.HasComponent<Game.Objects.Transform>(entity))
-            {
-                position = EntityManager.GetComponentData<Game.Objects.Transform>(entity).m_Position;
-                return true;
-            }
-
-            if (EntityManager.HasComponent<Game.Net.Node>(entity))
-            {
-                position = EntityManager.GetComponentData<Game.Net.Node>(entity).m_Position;
-                return true;
-            }
-
-            position = default;
-            return false;
-        }
-
-        /// <summary>Orders entities by index, for a stable log line.</summary>
-        private struct EntityIndexComparer : System.Collections.Generic.IComparer<Entity>
-        {
-            public int Compare(Entity x, Entity y) => x.Index.CompareTo(y.Index);
-        }
-
-        private bool ServesCruiseLine(Entity connection)
-        {
-            CruiseVoyageSystem cruise = World.GetExistingSystemManaged<CruiseVoyageSystem>();
-            return cruise != null && cruise.ServesCruiseLine(connection);
-        }
-
-        /// <summary>
-        /// Hotels renting an active building, with the building's position. Each update, on the
-        /// main thread: a city has tens of hotels, not thousands.
-        /// </summary>
-        private NativeList<HotelSlot> CollectHotels()
-        {
-            NativeArray<Entity> companies = m_HotelQuery.ToEntityArray(Allocator.Temp);
-            NativeList<HotelSlot> hotels = new NativeList<HotelSlot>(math.max(1, companies.Length), Allocator.TempJob);
-
-            for (int i = 0; i < companies.Length; i++)
-            {
-                Entity property = EntityManager.GetComponentData<PropertyRenter>(companies[i]).m_Property;
-
-                if (property == Entity.Null
-                    || !EntityManager.HasComponent<Building>(property)
-                    || !EntityManager.HasComponent<Game.Objects.Transform>(property)
-                    || BuildingUtils.CheckOption(EntityManager.GetComponentData<Building>(property), BuildingOption.Inactive))
-                {
-                    continue;
-                }
-
-                hotels.Add(new HotelSlot
-                {
-                    m_Company = companies[i],
-                    m_Property = property,
-                    m_Position = EntityManager.GetComponentData<Game.Objects.Transform>(property).m_Position
-                });
-            }
-
-            companies.Dispose();
-            return hotels;
         }
 
         /// <summary>
@@ -608,7 +633,15 @@ namespace TourismOverhaul.Systems
             [ReadOnly] public NativeList<Entity> m_Seekers;
             [ReadOnly] public NativeParallelHashMap<Entity, Entity> m_EntryStops;
             [ReadOnly] public NativeParallelHashMap<Entity, float3> m_EntryPositions;
-            [ReadOnly] public NativeList<HotelSlot> m_Hotels;
+
+            /// <summary>Hotel companies from m_HotelQuery; filtered into hotel slots when the job starts.</summary>
+            [ReadOnly] public NativeList<Entity> m_HotelCompanies;
+            [ReadOnly] public ComponentLookup<PropertyRenter> m_PropertyRenters;
+            [ReadOnly] public ComponentLookup<Building> m_Buildings;
+            [ReadOnly] public ComponentLookup<Game.Objects.Transform> m_Transforms;
+
+            /// <summary>AddMeetingSystem's queue, for a destination that is not a hotel.</summary>
+            public NativeQueue<AddMeetingSystem.AddMeeting> m_Meetings;
             [ReadOnly] public ComponentLookup<PathInformation> m_PathInformation;
             [ReadOnly] public BufferLookup<HouseholdCitizen> m_HouseholdCitizens;
             [ReadOnly] public ComponentLookup<CurrentBuilding> m_CurrentBuildings;
@@ -628,15 +661,59 @@ namespace TourismOverhaul.Systems
 
             public void Execute()
             {
+                NativeList<HotelSlot> hotels = CollectHotels();
+
                 int processed = 0;
 
                 for (int i = 0; i < m_Seekers.Length && processed < kMaxPerUpdate; i++)
                 {
-                    if (ProcessSeeker(m_Seekers[i]))
+                    if (ProcessSeeker(m_Seekers[i], hotels))
                     {
                         processed++;
                     }
                 }
+
+                hotels.Dispose();
+            }
+
+            /// <summary>
+            /// The hotels a new arrival can be booked into: a company renting a building that is
+            /// not inactive. Done here rather than on the main thread, where each read of
+            /// PropertyRenter, Building and Transform waited on the jobs writing them. A city has
+            /// tens of hotels, not thousands.
+            /// </summary>
+            private NativeList<HotelSlot> CollectHotels()
+            {
+                NativeList<HotelSlot> hotels = new NativeList<HotelSlot>(math.max(1, m_HotelCompanies.Length), Allocator.Temp);
+
+                for (int i = 0; i < m_HotelCompanies.Length; i++)
+                {
+                    Entity company = m_HotelCompanies[i];
+
+                    if (!m_PropertyRenters.TryGetComponent(company, out PropertyRenter renter))
+                    {
+                        continue;
+                    }
+
+                    Entity property = renter.m_Property;
+
+                    if (property == Entity.Null
+                        || !m_Buildings.TryGetComponent(property, out Building building)
+                        || !m_Transforms.TryGetComponent(property, out Game.Objects.Transform transform)
+                        || BuildingUtils.CheckOption(building, BuildingOption.Inactive))
+                    {
+                        continue;
+                    }
+
+                    hotels.Add(new HotelSlot
+                    {
+                        m_Company = company,
+                        m_Property = property,
+                        m_Position = transform.m_Position
+                    });
+                }
+
+                return hotels;
             }
 
             /// <summary>The building the household's citizens are in, as RequestPath reads it.</summary>
@@ -659,7 +736,7 @@ namespace TourismOverhaul.Systems
             }
 
             /// <returns>True when the household consumed a slot this update.</returns>
-            private bool ProcessSeeker(Entity household)
+            private bool ProcessSeeker(Entity household, NativeList<HotelSlot> hotels)
             {
                 if (!m_PathInformation.TryGetComponent(household, out PathInformation path))
                 {
@@ -667,7 +744,7 @@ namespace TourismOverhaul.Systems
                     // nearest hotel with a free room, measured from where it enters. See
                     // TryBookNearest for why this does not wait on the route search.
                     if (m_EntryPositions.TryGetValue(Location(household), out float3 entry)
-                        && TryBookNearest(household, entry))
+                        && TryBookNearest(household, entry, hotels))
                     {
                         return true;
                     }
@@ -684,7 +761,7 @@ namespace TourismOverhaul.Systems
 
                 if (path.m_Destination != Entity.Null)
                 {
-                    AcceptTarget(household, path.m_Destination);
+                    AcceptTarget(household, path.m_Destination, hadPath: true);
                     return true;
                 }
 
@@ -772,10 +849,6 @@ namespace TourismOverhaul.Systems
             }
 
             /// <summary>
-            /// Books the room or heads for the attraction. Mirrors the native HotelReserveJob
-            /// (TouristFindTargetSystem.cs:170-199) so lodging behaves exactly as before.
-            /// </summary>
-            /// <summary>
             /// Books a new arrival into the nearest hotel with a free room, without a route search.
             ///
             /// The search was measured failing from where arrivals enter the city: 0 found in
@@ -788,14 +861,14 @@ namespace TourismOverhaul.Systems
             /// nearest where they come in rather than whichever came first. With no free room
             /// anywhere the route search still runs, and can still find an attraction to visit.
             /// </summary>
-            private bool TryBookNearest(Entity household, float3 entry)
+            private bool TryBookNearest(Entity household, float3 entry, NativeList<HotelSlot> hotels)
             {
                 int best = -1;
                 float bestDistance = float.MaxValue;
 
-                for (int i = 0; i < m_Hotels.Length; i++)
+                for (int i = 0; i < hotels.Length; i++)
                 {
-                    HotelSlot hotel = m_Hotels[i];
+                    HotelSlot hotel = hotels[i];
 
                     if (!m_LodgingProviders.TryGetComponent(hotel.m_Company, out LodgingProvider provider)
                         || provider.m_FreeRooms <= 0)
@@ -818,11 +891,29 @@ namespace TourismOverhaul.Systems
                 }
 
                 m_Counts[kBooked]++;
-                AcceptTarget(household, m_Hotels[best].m_Property);
+                AcceptTarget(household, hotels[best].m_Property, hadPath: false);
                 return true;
             }
 
-            private void AcceptTarget(Entity household, Entity destination)
+            /// <summary>
+            /// Books the room or heads for the attraction. Mirrors the native
+            /// TouristFindTargetJob's handling of a found destination (TouristFindTargetSystem.cs:
+            /// 121-147) and its HotelReserveJob (:170-199), so lodging behaves exactly as before.
+            ///
+            /// Two parts of the native handling were missing:
+            ///
+            ///   - PathInformation is removed, as the native job does (:146). It was only removed
+            ///     on a retry, so a household that sought again later found the old answer still on
+            ///     it, and went straight back to that destination with no new search and no chance
+            ///     at the nearest-hotel booking.
+            ///   - A destination that is not a hotel queues the attraction meeting the native job
+            ///     queues (:132-139), AddMeeting with LeisureType.Attractions.
+            /// </summary>
+            /// <param name="hadPath">
+            /// Whether the household carries a PathInformation from a search. A booking made
+            /// without one has nothing to remove.
+            /// </param>
+            private void AcceptTarget(Entity household, Entity destination, bool hadPath)
             {
                 m_Attempts.Remove(household);
                 m_Counts[kFound]++;
@@ -834,6 +925,19 @@ namespace TourismOverhaul.Systems
                     && m_LodgingProviders.HasComponent(renters[0].m_Renter))
                 {
                     hotel = renters[0].m_Renter;
+                }
+                else
+                {
+                    m_Meetings.Enqueue(new AddMeetingSystem.AddMeeting
+                    {
+                        m_Household = household,
+                        m_Type = LeisureType.Attractions
+                    });
+                }
+
+                if (hadPath)
+                {
+                    m_CommandBuffer.RemoveComponent<PathInformation>(household);
                 }
 
                 if (hotel != Entity.Null && m_TouristHouseholds.HasComponent(household))
