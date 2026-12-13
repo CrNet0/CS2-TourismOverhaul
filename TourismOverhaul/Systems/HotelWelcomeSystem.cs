@@ -51,16 +51,13 @@ namespace TourismOverhaul.Systems
         private ComponentLookup<StorageLimitData> m_StorageLimits;
         private BufferLookup<Game.Economy.Resources> m_Resources;
 
-        /// <summary>Written by the last update's BonusJob: rooms in opening hotels, and how many.</summary>
+        /// <summary>Written by the last update's BonusJob: rooms in opening hotels.</summary>
         private NativeArray<int> m_BonusCounts;
         private JobHandle m_LastJob;
         private bool m_BonusPending;
 
         /// <summary>Extra tourists currently allowed by hotels inside their opening period.</summary>
         public int WelcomeBonus { get; private set; }
-
-        /// <summary>Hotels currently inside their opening period.</summary>
-        public int OpeningHotels { get; private set; }
 
         // 262144 frames per in-game day; 512 gives 512 checks/day, so a new hotel is picked up
         // within seconds of opening.
@@ -77,7 +74,7 @@ namespace TourismOverhaul.Systems
             m_ProcessData = GetComponentLookup<IndustrialProcessData>(isReadOnly: true);
             m_StorageLimits = GetComponentLookup<StorageLimitData>(isReadOnly: true);
             m_Resources = GetBufferLookup<Game.Economy.Resources>(isReadOnly: false);
-            m_BonusCounts = new NativeArray<int>(2, Allocator.Persistent);
+            m_BonusCounts = new NativeArray<int>(1, Allocator.Persistent);
 
             // LodgingProvider alone identifies a hotel company. PropertyRenter and Renter used to
             // be required as well, which quietly excluded hotels in signature buildings: those are
@@ -124,7 +121,6 @@ namespace TourismOverhaul.Systems
             m_NeedsBaseline = true;
             m_BonusPending = false;
             WelcomeBonus = 0;
-            OpeningHotels = 0;
         }
 
         protected override void OnUpdate()
@@ -134,7 +130,6 @@ namespace TourismOverhaul.Systems
             if (settings == null || !settings.EnableHotelWelcome)
             {
                 WelcomeBonus = 0;
-                OpeningHotels = 0;
                 return;
             }
 
@@ -144,7 +139,6 @@ namespace TourismOverhaul.Systems
             if (m_BonusPending)
             {
                 m_BonusPending = false;
-                OpeningHotels = m_BonusCounts[1];
                 WelcomeBonus = (int)math.round(
                     m_BonusCounts[0] * (math.clamp(settings.HotelWelcomeBoost, 0, 200) / 100f));
             }
@@ -167,12 +161,10 @@ namespace TourismOverhaul.Systems
             if (m_HotelQuery.IsEmptyIgnoreFilter)
             {
                 WelcomeBonus = 0;
-                OpeningHotels = 0;
                 return;
             }
 
             m_BonusCounts[0] = 0;
-            m_BonusCounts[1] = 0;
 
             JobHandle job = ScheduleBonusCount(frame, Dependency);
             job = ScheduleStocking(settings, frame, job);
@@ -368,7 +360,7 @@ namespace TourismOverhaul.Systems
             [ReadOnly] public BufferTypeHandle<Renter> m_RenterType;
             public uint m_Frame;
 
-            /// <summary>[0] rooms in opening hotels, [1] opening hotels.</summary>
+            /// <summary>[0] rooms in opening hotels.</summary>
             public NativeArray<int> m_Counts;
 
             public void Execute(
@@ -391,7 +383,6 @@ namespace TourismOverhaul.Systems
                     }
 
                     m_Counts[0] += math.max(0, providers[i].m_FreeRooms) + (hasRenters ? renters[i].Length : 0);
-                    m_Counts[1]++;
                 }
             }
         }

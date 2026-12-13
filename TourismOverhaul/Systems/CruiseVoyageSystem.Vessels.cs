@@ -104,6 +104,15 @@ namespace TourismOverhaul.Systems
             public EntityCommandBuffer m_CommandBuffer;
 
             public Entity m_CruiseLinePrefab;
+
+            /// <summary>
+            /// The cruise line's route, its map-edge connection and the waypoint that reaches it,
+            /// found once per update on the main thread; see TryGetOutsideConnection.
+            /// </summary>
+            public Entity m_LineRoute;
+            public Entity m_LineSeaward;
+            public Entity m_LineSeawardWaypoint;
+
             public uint m_Frame;
             public uint m_ShoreLeave;
             public uint m_LastCall;
@@ -257,45 +266,17 @@ namespace TourismOverhaul.Systems
                        && m_PrefabRefs[route].m_Prefab == m_CruiseLinePrefab;
             }
 
-            /// <summary>The entity in a stop's owner chain that carries OutsideConnection.</summary>
-            private Entity OutsideConnectionOf(Entity stop)
-            {
-                Entity walk = stop;
-
-                for (int hop = 0; hop < 8; hop++)
-                {
-                    if (m_OutsideConnections.HasComponent(walk))
-                    {
-                        return walk;
-                    }
-
-                    if (!m_Owners.HasComponent(walk))
-                    {
-                        return Entity.Null;
-                    }
-
-                    Entity owner = m_Owners[walk].m_Owner;
-
-                    if (owner == Entity.Null || !m_Entities.Exists(owner))
-                    {
-                        return Entity.Null;
-                    }
-
-                    walk = owner;
-                }
-
-                return Entity.Null;
-            }
-
-            private bool StopIsOutsideConnection(Entity stop)
-            {
-                return stop != Entity.Null && m_Entities.Exists(stop) && OutsideConnectionOf(stop) != Entity.Null;
-            }
+            private bool StopIsOutsideConnection(Entity stop) =>
+                StopTopology.IsOutsideConnection(stop, ref m_Owners, ref m_OutsideConnections, ref m_Entities);
 
             /// <summary>
             /// The line's map-edge connection and how many people are queued at it, resolved from the
             /// route so the queue can be built while the ship is elsewhere. Households are created at
             /// the connection object itself (TouristDemandSystem.SpawnTouristHouseholds:1283-1288).
+            ///
+            /// A vessel on the cruise line takes the connection and waypoint the main thread found
+            /// this update by the same walk over the same route, and only reads the queue here,
+            /// because the queue is the game's to write. Any other route is walked as before.
             /// </summary>
             private bool TryGetOutsideConnection(Entity vehicle, out Entity connection, out int waiting)
             {
@@ -308,6 +289,18 @@ namespace TourismOverhaul.Systems
                 }
 
                 Entity route = m_CurrentRoutes[vehicle].m_Route;
+
+                if (route != Entity.Null && route == m_LineRoute)
+                {
+                    connection = m_LineSeaward;
+
+                    if (connection != Entity.Null && m_WaitingPassengers.HasComponent(m_LineSeawardWaypoint))
+                    {
+                        waiting = m_WaitingPassengers[m_LineSeawardWaypoint].m_Count;
+                    }
+
+                    return connection != Entity.Null;
+                }
 
                 if (route == Entity.Null || !m_Entities.Exists(route) || !m_RouteWaypoints.HasBuffer(route))
                 {
@@ -332,7 +325,8 @@ namespace TourismOverhaul.Systems
                         continue;
                     }
 
-                    connection = OutsideConnectionOf(stop);
+                    connection = StopTopology.OutsideConnectionOf(
+                        stop, ref m_Owners, ref m_OutsideConnections, ref m_Entities);
 
                     if (m_WaitingPassengers.HasComponent(waypoint))
                     {
@@ -449,64 +443,13 @@ namespace TourismOverhaul.Systems
                         continue;
                     }
 
-                    building = stop;
-                    isOutsideConnection = m_OutsideConnections.HasComponent(stop);
-
-                    Entity walk = stop;
-
-                    for (int hop = 0; hop < 8; hop++)
-                    {
-                        if (!m_Owners.HasComponent(walk))
-                        {
-                            break;
-                        }
-
-                        Entity owner = m_Owners[walk].m_Owner;
-
-                        if (owner == Entity.Null || !m_Entities.Exists(owner))
-                        {
-                            break;
-                        }
-
-                        building = owner;
-                        walk = owner;
-
-                        if (m_OutsideConnections.HasComponent(owner))
-                        {
-                            isOutsideConnection = true;
-                            break;
-                        }
-                    }
+                    building = StopTopology.ResolveStopBuilding(
+                        stop, ref m_Owners, ref m_OutsideConnections, ref m_Entities, out isOutsideConnection);
 
                     return true;
                 }
 
                 return false;
-            }
-
-            /// <summary>The building a stop belongs to — the owner walk TryResolveCurrentStop makes.</summary>
-            private Entity BuildingOf(Entity stop)
-            {
-                Entity walk = stop;
-
-                for (int hop = 0; hop < 8; hop++)
-                {
-                    if (m_OutsideConnections.HasComponent(walk) || !m_Owners.HasComponent(walk))
-                    {
-                        break;
-                    }
-
-                    Entity owner = m_Owners[walk].m_Owner;
-
-                    if (owner == Entity.Null || !m_Entities.Exists(owner))
-                    {
-                        break;
-                    }
-
-                    walk = owner;
-                }
-
-                return walk;
             }
 
             /// <summary>
@@ -536,7 +479,9 @@ namespace TourismOverhaul.Systems
 
                 Entity stop = m_Connected[waypoint].m_Connected;
 
-                if (stop == Entity.Null || !m_BoardingVehicles.HasComponent(stop) || BuildingOf(stop) != terminal)
+                if (stop == Entity.Null
+                    || !m_BoardingVehicles.HasComponent(stop)
+                    || StopTopology.BuildingOf(stop, ref m_Owners, ref m_OutsideConnections, ref m_Entities) != terminal)
                 {
                     return false;
                 }

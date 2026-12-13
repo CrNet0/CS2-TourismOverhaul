@@ -64,9 +64,6 @@ namespace TourismOverhaul.Systems
         /// </summary>
         private NativeHashMap<Entity, int2> m_AuthoredMaxService;
 
-        /// <summary>Service capacity per lodging prefab after scaling. For diagnostics.</summary>
-        public int ScaledMaxService { get; private set; }
-
         private SimulationSystem m_SimulationSystem;
         private ResourceSystem m_ResourceSystem;
         private CityProductionStatisticSystem m_CityProductionStatisticSystem;
@@ -81,14 +78,10 @@ namespace TourismOverhaul.Systems
         private BufferLookup<Game.Economy.Resources> m_Resources;
         private ComponentLookup<CompanyStatisticData> m_Statistics;
 
-        /// <summary>Written by the last update's job: [0] charged to guests, [1] total rooms.</summary>
+        /// <summary>Written by the last update's job: [0] charged to guests.</summary>
         private NativeArray<long> m_Results;
         private JobHandle m_LastJob;
         private bool m_ResultsPending;
-        private bool m_RoomsPending;
-
-        /// <summary>Total rooms across all managed hotels at the last update. For diagnostics.</summary>
-        public int TotalRooms { get; private set; }
 
         // Identical to LodgingProviderSystem.GetUpdateInterval (:259-262): 262144 / (32 * 16) = 512.
         public override int GetUpdateInterval(SystemUpdatePhase phase) => 262144 / (kUpdatesPerDay * 16);
@@ -116,7 +109,7 @@ namespace TourismOverhaul.Systems
             m_TouristWrite = GetComponentLookup<TouristHousehold>(isReadOnly: false);
             m_Resources = GetBufferLookup<Game.Economy.Resources>(isReadOnly: false);
             m_Statistics = GetComponentLookup<CompanyStatisticData>(isReadOnly: false);
-            m_Results = new NativeArray<long>(2, Allocator.Persistent);
+            m_Results = new NativeArray<long>(1, Allocator.Persistent);
             m_AuthoredMaxService = new NativeHashMap<Entity, int2>(16, Allocator.Persistent);
 
             // Mirrors LodgingProviderSystem.m_ProviderQuery (:278).
@@ -188,14 +181,7 @@ namespace TourismOverhaul.Systems
                 m_ResultsPending = false;
             }
 
-            if (m_RoomsPending)
-            {
-                TotalRooms = (int)m_Results[1];
-                m_RoomsPending = false;
-            }
-
             m_Results[0] = 0;
-            m_Results[1] = 0;
 
             TourismOverhaulSetting settings = Mod.Settings;
 
@@ -272,7 +258,7 @@ namespace TourismOverhaul.Systems
         /// Multiplying rooms without this leaves a hotel's ServiceCompanyData.m_MaxService at its
         /// authored value, so a much larger hotel fills its service stock and stops:
         ///
-        ///     // EconomyUtils.GetCompanyProductionPerDay (:1483-1491)
+        ///     // EconomyUtils.GetCompanyProductionPerDay (:1505-1510)
         ///     float num5 = serviceAvailable.m_ServiceAvailable / serviceCompanyData.m_MaxService;
         ///     if (num5 &gt;= 0.8f)
         ///         num4 = (int)math.ceil(math.lerp(num4, 0f, math.saturate((num5 - 0.8f) / 0.2f)));
@@ -292,16 +278,15 @@ namespace TourismOverhaul.Systems
                 return;
             }
 
+            // The last lodging prefab's new maximum, for the log line only.
+            int lastScaled = 0;
+
             NativeArray<Entity> prefabs = m_LodgingPrefabQuery.ToEntityArray(Allocator.Temp);
             try
             {
                 for (int i = 0; i < prefabs.Length; i++)
                 {
-                    if (!EntityManager.HasComponent<IndustrialProcessData>(prefabs[i]))
-                    {
-                        continue;
-                    }
-
+                    // m_LodgingPrefabQuery requires IndustrialProcessData, so it is always there.
                     if ((EntityManager.GetComponentData<IndustrialProcessData>(prefabs[i]).m_Output.m_Resource
                          & Resource.Lodging) == Resource.NoResource)
                     {
@@ -322,8 +307,7 @@ namespace TourismOverhaul.Systems
                     service.m_MaxService = (int)math.clamp((long)baseMaxService * multiplier, 1L, int.MaxValue);
                     EntityManager.SetComponentData(prefabs[i], service);
                     m_AuthoredMaxService[prefabs[i]] = new int2(baseMaxService, service.m_MaxService);
-
-                    ScaledMaxService = service.m_MaxService;
+                    lastScaled = service.m_MaxService;
                 }
             }
             finally
@@ -333,7 +317,7 @@ namespace TourismOverhaul.Systems
 
             m_LastWrittenServiceMultiplier = multiplier;
 
-            Mod.Log.Info($"Hotel service capacity scaled x{multiplier} (now {ScaledMaxService} per hotel).");
+            Mod.Log.Info($"Hotel service capacity scaled x{multiplier} (now {lastScaled} per hotel).");
         }
 
         /// <summary>
@@ -537,7 +521,6 @@ namespace TourismOverhaul.Systems
                 CityProductionStatisticSystem.CityResourceUsage.Consumer.Citizens, job);
 
             m_ResultsPending = true;
-            m_RoomsPending = true;
             m_LastJob = job;
             Dependency = job;
         }
@@ -564,7 +547,7 @@ namespace TourismOverhaul.Systems
             public NativeArray<int> m_UsageAccumulator;
             public int m_LodgingIndex;
 
-            /// <summary>[0] charged to guests, [1] total rooms.</summary>
+            /// <summary>[0] charged to guests.</summary>
             public NativeArray<long> m_Results;
 
             public void Execute(
@@ -582,12 +565,11 @@ namespace TourismOverhaul.Systems
 
                 for (int i = 0; i < chunk.Count; i++)
                 {
-                    m_Results[1] += UpdateHotel(companies[i], i, providers, services, renterAccessor);
+                    UpdateHotel(companies[i], i, providers, services, renterAccessor);
                 }
             }
 
-            /// <summary>Returns the room count for this hotel, or 0 if it was not processed.</summary>
-            private int UpdateHotel(
+            private void UpdateHotel(
                 Entity company,
                 int index,
                 NativeArray<LodgingProvider> providers,
@@ -600,12 +582,12 @@ namespace TourismOverhaul.Systems
                 if (!m_Lookups.m_PropertyRenters.HasComponent(company))
                 {
                     renters.Clear();
-                    return 0;
+                    return;
                 }
 
                 if (!m_Lookups.TryGetRoomCount(company, out int roomCount, out bool signature))
                 {
-                    return 0;
+                    return;
                 }
 
                 // Signature and other placeable zoned buildings are hand-placed and excluded by request.
@@ -683,13 +665,14 @@ namespace TourismOverhaul.Systems
                 service.m_ServiceAvailable = math.max(0, service.m_ServiceAvailable - lodgingConsumed);
 
                 // A full hotel has sold everything it has. ServiceCompanySystem flags "not enough
-                // customers" when unsold service is above 90% of m_MaxService (:169), and replaces
-                // that with a free-rooms test for hotels only while m_FreeRooms > 0 (:170-173). A
+                // customers" when unsold service is above m_NoCustomersServiceLimit of m_MaxService
+                // (:175), and replaces that with a free-rooms test for hotels only while
+                // m_FreeRooms > 0 (:176-178). A
                 // hotel with every room taken therefore skips the rooms test and is judged on
                 // service stock alone, which its own production keeps near the (doubled) maximum,
                 // since guests draw little of it: full hotels wore the no-customers warning.
                 // Emptying the stock when no room is free makes the game's own test pass, and it
-                // removes the icon itself on its next update (:190-195).
+                // removes the icon itself on its next update (:196-200).
                 if (provider.m_FreeRooms <= 0 && renters.Length > 0)
                 {
                     service.m_ServiceAvailable = 0;
@@ -702,8 +685,6 @@ namespace TourismOverhaul.Systems
                     statistics.m_CurrentNumberOfCustomers += guests;
                     m_Statistics[company] = statistics;
                 }
-
-                return roomCount;
             }
         }
 

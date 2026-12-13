@@ -166,7 +166,7 @@ namespace TourismOverhaul
             "#" + TourismOverhaulSetting.GroupReporting,
             nameof(TourismOverhaulSetting.TouristsPerThousandCitizens),
             nameof(TourismOverhaulSetting.MaximumTourists),
-            nameof(TourismOverhaulSetting.MaxArrivalsPerUpdate),
+            "MaxArrivalsPerUpdate", // retired 2.3.0; kept so later entries keep their positions
             nameof(TourismOverhaulSetting.ArrivalWeightRoad),
             nameof(TourismOverhaulSetting.ArrivalWeightTrain),
             nameof(TourismOverhaulSetting.ArrivalWeightAir),
@@ -213,8 +213,8 @@ namespace TourismOverhaul
             // Appended with no locale entries anywhere below, which is the documented way to add
             // one: For() falls back to English for any key past the end of a locale's array.
             nameof(TourismOverhaulSetting.SpreadParkVisitors),
-            nameof(TourismOverhaulSetting.AttractionCrowdTolerance),
-            nameof(TourismOverhaulSetting.MaxParkVisitorsPerCell),
+            "AttractionCrowdTolerance", // retired 2.3.0; kept so later entries keep their positions
+            "MaxParkVisitorsPerCell", // retired 2.3.0; kept so later entries keep their positions
             nameof(TourismOverhaulSetting.VisitorCapacityMultiplier)
         };
 

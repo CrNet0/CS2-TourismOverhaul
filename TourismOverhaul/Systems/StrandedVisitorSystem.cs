@@ -3,8 +3,11 @@ using Game.Agents;
 using Game.Citizens;
 using Game.Common;
 using Game.Tools;
+using Unity.Burst;
+using Unity.Burst.Intrinsics;
 using Unity.Collections;
 using Unity.Entities;
+using Unity.Jobs;
 
 namespace TourismOverhaul.Systems
 {
@@ -30,6 +33,10 @@ namespace TourismOverhaul.Systems
     ///
     /// Stranded parties get MovingAway to the connection they are in, which completes on the spot,
     /// the same departure the voyage system gives a party written off at the deadline.
+    ///
+    /// The pass is a Burst job. It used to walk every tourist household on the main thread, which
+    /// first had to wait for every job writing HouseholdCitizen and CurrentBuilding. The job's
+    /// result is taken up on the next pass, 4096 frames on, which is what the log line reports.
     /// </summary>
     public partial class StrandedVisitorSystem : GameSystemBase
     {
@@ -41,7 +48,15 @@ namespace TourismOverhaul.Systems
 
         /// <summary>Household to the frame it was first seen stranded.</summary>
         private NativeParallelHashMap<Entity, uint> m_FirstSeen;
+
+        /// <summary>The same, as the job in flight finds it; swapped in when the job is taken up.</summary>
         private NativeParallelHashMap<Entity, uint> m_StillStranded;
+
+        /// <summary>Parties the job in flight sent home, for the log line.</summary>
+        private NativeArray<int> m_Sent;
+
+        private JobHandle m_LastJob;
+        private bool m_JobPending;
 
         private Game.Simulation.SimulationSystem m_SimulationSystem;
 
@@ -55,6 +70,7 @@ namespace TourismOverhaul.Systems
             m_SimulationSystem = World.GetOrCreateSystemManaged<Game.Simulation.SimulationSystem>();
             m_FirstSeen = new NativeParallelHashMap<Entity, uint>(64, Allocator.Persistent);
             m_StillStranded = new NativeParallelHashMap<Entity, uint>(64, Allocator.Persistent);
+            m_Sent = new NativeArray<int>(1, Allocator.Persistent);
 
             m_TouristQuery = GetEntityQuery(
                 ComponentType.ReadOnly<TouristHousehold>(),
@@ -68,119 +84,151 @@ namespace TourismOverhaul.Systems
 
         protected override void OnDestroy()
         {
+            m_LastJob.Complete();
             m_FirstSeen.Dispose();
             m_StillStranded.Dispose();
+            m_Sent.Dispose();
             base.OnDestroy();
         }
 
         protected override void OnUpdate()
         {
+            // Scheduled 4096 frames ago; this only takes up what it found.
+            m_LastJob.Complete();
+
+            if (m_JobPending)
+            {
+                m_JobPending = false;
+
+                // Only parties seen stranded on that pass keep their clock; anyone who left starts
+                // over.
+                (m_FirstSeen, m_StillStranded) = (m_StillStranded, m_FirstSeen);
+
+                if (m_Sent[0] > 0)
+                {
+                    Mod.Log.Info(
+                        $"Sent home {m_Sent[0]} tourist parties that had been sitting in an outside connection "
+                        + "with a hotel and nothing to do for over 1.5 in-game hours.");
+                }
+            }
+
             if (m_TouristQuery.IsEmptyIgnoreFilter)
             {
                 m_FirstSeen.Clear();
                 return;
             }
 
-            // Read on the main thread, so wait for the jobs writing what is read, and only those.
-            EntityManager.CompleteDependencyBeforeRO<HouseholdCitizen>();
-            EntityManager.CompleteDependencyBeforeRO<CurrentBuilding>();
-
-            ComponentLookup<CurrentBuilding> buildings = GetComponentLookup<CurrentBuilding>(isReadOnly: true);
-            ComponentLookup<Game.Objects.OutsideConnection> connections =
-                GetComponentLookup<Game.Objects.OutsideConnection>(isReadOnly: true);
-            BufferTypeHandle<HouseholdCitizen> citizenHandle = GetBufferTypeHandle<HouseholdCitizen>(isReadOnly: true);
-            EntityTypeHandle entityHandle = GetEntityTypeHandle();
-
-            uint frame = m_SimulationSystem.frameIndex;
-            EntityCommandBuffer commandBuffer = default;
-            int sent = 0;
+            m_Sent[0] = 0;
             m_StillStranded.Clear();
 
-            NativeArray<ArchetypeChunk> chunks = m_TouristQuery.ToArchetypeChunkArray(Allocator.Temp);
-            try
+            JobHandle job = new StrandedJob
             {
-                for (int c = 0; c < chunks.Length; c++)
-                {
-                    NativeArray<Entity> households = chunks[c].GetNativeArray(entityHandle);
-                    BufferAccessor<HouseholdCitizen> citizens = chunks[c].GetBufferAccessor(ref citizenHandle);
+                m_EntityType = GetEntityTypeHandle(),
+                m_CitizenType = GetBufferTypeHandle<HouseholdCitizen>(isReadOnly: true),
+                m_Buildings = GetComponentLookup<CurrentBuilding>(isReadOnly: true),
+                m_Connections = GetComponentLookup<Game.Objects.OutsideConnection>(isReadOnly: true),
+                m_FirstSeen = m_FirstSeen,
+                m_StillStranded = m_StillStranded,
+                m_Sent = m_Sent,
+                m_Frame = m_SimulationSystem.frameIndex,
+                m_CommandBuffer = m_EndFrameBarrier.CreateCommandBuffer(),
+            }.Schedule(m_TouristQuery, Dependency);
 
-                    for (int i = 0; i < households.Length; i++)
-                    {
-                        if (!IsStranded(citizens[i], buildings, connections, out Entity connection))
-                        {
-                            continue;
-                        }
-
-                        Entity household = households[i];
-                        if (!m_FirstSeen.TryGetValue(household, out uint firstSeen))
-                        {
-                            m_StillStranded.TryAdd(household, frame);
-                            continue;
-                        }
-
-                        if (frame - firstSeen < kStrandedFrames)
-                        {
-                            m_StillStranded.TryAdd(household, firstSeen);
-                            continue;
-                        }
-
-                        if (sent == 0)
-                        {
-                            commandBuffer = m_EndFrameBarrier.CreateCommandBuffer();
-                        }
-
-                        commandBuffer.AddComponent(household, new MovingAway
-                        {
-                            m_Target = connection,
-                            m_Reason = MoveAwayReason.None
-                        });
-                        sent++;
-                    }
-                }
-            }
-            finally
-            {
-                chunks.Dispose();
-            }
-
-            // Only parties seen stranded on this pass keep their clock; anyone who left starts over.
-            (m_FirstSeen, m_StillStranded) = (m_StillStranded, m_FirstSeen);
-
-            if (sent > 0)
-            {
-                Mod.Log.Info(
-                    $"Sent home {sent} tourist parties that had been sitting in an outside connection "
-                    + "with a hotel and nothing to do for over 1.5 in-game hours.");
-            }
+            m_EndFrameBarrier.AddJobHandleForProducer(job);
+            m_LastJob = job;
+            m_JobPending = true;
+            Dependency = job;
         }
 
-        /// <summary>Every citizen of the party inside the same outside connection building.</summary>
-        private static bool IsStranded(
-            DynamicBuffer<HouseholdCitizen> citizens,
-            ComponentLookup<CurrentBuilding> buildings,
-            ComponentLookup<Game.Objects.OutsideConnection> connections,
-            out Entity connection)
+        protected override void OnGameLoadingComplete(
+            Colossal.Serialization.Entities.Purpose purpose, GameMode mode)
         {
-            connection = Entity.Null;
+            base.OnGameLoadingComplete(purpose, mode);
 
-            if (citizens.Length == 0)
+            // Households and frames from the last world mean nothing in this one.
+            m_LastJob.Complete();
+            m_JobPending = false;
+            m_FirstSeen.Clear();
+            m_StillStranded.Clear();
+        }
+
+        /// <summary>
+        /// Notes each stranded party's first sighting into m_StillStranded, and sends home those
+        /// first seen at least kStrandedFrames ago. Single-threaded: it writes a shared map.
+        /// </summary>
+        [BurstCompile]
+        private struct StrandedJob : IJobChunk
+        {
+            [ReadOnly] public EntityTypeHandle m_EntityType;
+            [ReadOnly] public BufferTypeHandle<HouseholdCitizen> m_CitizenType;
+            [ReadOnly] public ComponentLookup<CurrentBuilding> m_Buildings;
+            [ReadOnly] public ComponentLookup<Game.Objects.OutsideConnection> m_Connections;
+            [ReadOnly] public NativeParallelHashMap<Entity, uint> m_FirstSeen;
+            public NativeParallelHashMap<Entity, uint> m_StillStranded;
+            public NativeArray<int> m_Sent;
+            public uint m_Frame;
+            public EntityCommandBuffer m_CommandBuffer;
+
+            public void Execute(
+                in ArchetypeChunk chunk, int unfilteredChunkIndex, bool useEnabledMask, in v128 chunkEnabledMask)
             {
-                return false;
+                NativeArray<Entity> households = chunk.GetNativeArray(m_EntityType);
+                BufferAccessor<HouseholdCitizen> citizens = chunk.GetBufferAccessor(ref m_CitizenType);
+
+                for (int i = 0; i < households.Length; i++)
+                {
+                    if (!IsStranded(citizens[i], out Entity connection))
+                    {
+                        continue;
+                    }
+
+                    Entity household = households[i];
+
+                    if (!m_FirstSeen.TryGetValue(household, out uint firstSeen))
+                    {
+                        m_StillStranded.TryAdd(household, m_Frame);
+                        continue;
+                    }
+
+                    if (m_Frame - firstSeen < kStrandedFrames)
+                    {
+                        m_StillStranded.TryAdd(household, firstSeen);
+                        continue;
+                    }
+
+                    m_CommandBuffer.AddComponent(household, new MovingAway
+                    {
+                        m_Target = connection,
+                        m_Reason = MoveAwayReason.None
+                    });
+                    m_Sent[0]++;
+                }
             }
 
-            for (int i = 0; i < citizens.Length; i++)
+            /// <summary>Every citizen of the party inside the same outside connection building.</summary>
+            private bool IsStranded(DynamicBuffer<HouseholdCitizen> citizens, out Entity connection)
             {
-                if (!buildings.TryGetComponent(citizens[i].m_Citizen, out CurrentBuilding building)
-                    || !connections.HasComponent(building.m_CurrentBuilding)
-                    || (connection != Entity.Null && building.m_CurrentBuilding != connection))
+                connection = Entity.Null;
+
+                if (citizens.Length == 0)
                 {
                     return false;
                 }
 
-                connection = building.m_CurrentBuilding;
-            }
+                for (int i = 0; i < citizens.Length; i++)
+                {
+                    if (!m_Buildings.TryGetComponent(citizens[i].m_Citizen, out CurrentBuilding building)
+                        || !m_Connections.HasComponent(building.m_CurrentBuilding)
+                        || (connection != Entity.Null && building.m_CurrentBuilding != connection))
+                    {
+                        return false;
+                    }
 
-            return true;
+                    connection = building.m_CurrentBuilding;
+                }
+
+                return true;
+            }
         }
     }
 }

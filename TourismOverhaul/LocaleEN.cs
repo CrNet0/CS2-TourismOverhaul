@@ -341,21 +341,6 @@ namespace TourismOverhaul
                     "anyone looks elsewhere."
                 },
                 {
-                    m_Setting.GetOptionLabelLocaleID(nameof(TourismOverhaulSetting.AttractionCrowdTolerance)),
-                    "How busy a place gets before it puts people off"
-                },
-                {
-                    m_Setting.GetOptionDescLocaleID(nameof(TourismOverhaulSetting.AttractionCrowdTolerance)),
-                    "How many visitors an attraction absorbs before it starts to look crowded, as a " +
-                    "multiple of what its size suggests.\n\n" +
-                    "Low values spread visitors across your city aggressively: a place gets busy, " +
-                    "loses its appeal quickly, and the next arrivals pick somewhere else. High " +
-                    "values let a favourite stay packed.\n\n" +
-                    "This is the setting that decides how many people turn up at a park at all. If " +
-                    "one park is always heaving while others sit empty, turn this down.\n\n" +
-                    "Needs \"Crowded places lose their appeal\" switched on."
-                },
-                {
                     m_Setting.GetOptionLabelLocaleID(nameof(TourismOverhaulSetting.VisitorCapacityMultiplier)),
                     "Attraction and park visitor capacity"
                 },
@@ -370,20 +355,6 @@ namespace TourismOverhaul
                     "Shops, restaurants and amusement rides are not changed. Raise this if your " +
                     "attractions still show \"Too crowded\"; lower it to send visitors to more " +
                     "places."
-                },
-                {
-                    m_Setting.GetOptionLabelLocaleID(nameof(TourismOverhaulSetting.MaxParkVisitorsPerCell)),
-                    "Park visitor limit (per lot cell)"
-                },
-                {
-                    m_Setting.GetOptionDescLocaleID(nameof(TourismOverhaulSetting.MaxParkVisitorsPerCell)),
-                    "How many visitors a park takes, per cell of its lot, before it counts as " +
-                    "full. A 12x12 park at 1.00 is full at 144.\n\n" +
-                    "The game now steers ordinary park trips away from full parks by itself. " +
-                    "This limit covers the other way tourists arrive, sightseeing at " +
-                    "attractions: a full park loses most of its pull until it is down to " +
-                    "three quarters.\n\n" +
-                    "Lower means quieter parks and tourists spread across more of them."
                 },
                 {
                     m_Setting.GetOptionLabelLocaleID(nameof(TourismOverhaulSetting.SpreadParkVisitors)),
@@ -428,18 +399,6 @@ namespace TourismOverhaul
                     "Set to 0 for the base game's behaviour."
                 },
                 {
-                    m_Setting.GetOptionLabelLocaleID(nameof(TourismOverhaulSetting.MaxArrivalsPerUpdate)),
-                    "Arrival speed"
-                },
-                {
-                    m_Setting.GetOptionDescLocaleID(nameof(TourismOverhaulSetting.MaxArrivalsPerUpdate)),
-                    "How many tourist groups can arrive at once. Higher fills a shortfall faster " +
-                    "but means burstier arrivals and more routing work each tick.\n\n" +
-                    "This only sets the pace, not the destination — the tourist target decides how " +
-                    "many end up in your city. Raise it if numbers climb too slowly after building " +
-                    "hotels or attractions."
-                },
-                {
                     m_Setting.GetOptionLabelLocaleID(nameof(TourismOverhaulSetting.PreferLargerTouristGroups)),
                     "Prefer larger tourist groups"
                 },
@@ -481,16 +440,6 @@ namespace TourismOverhaul
                     m_Setting.GetOptionDescLocaleID(nameof(TourismOverhaulSetting.HotelWelcomeBoost)),
                     "Extra visitors during the boost, as a percentage of the new hotel's rooms. " +
                     "At 100% the city draws enough additional tourists to fill it."
-                },
-                {
-                    m_Setting.GetOptionLabelLocaleID(nameof(TourismOverhaulSetting.HotelWelcomeArrivalMultiplier)),
-                    "Opening arrival speed"
-                },
-                {
-                    m_Setting.GetOptionDescLocaleID(nameof(TourismOverhaulSetting.HotelWelcomeArrivalMultiplier)),
-                    "How much faster tourists arrive while a hotel is opening. Without this the " +
-                    "extra visitors would trickle in over days and the boost would lapse before " +
-                    "they reached the city."
                 },
                 {
                     m_Setting.GetOptionLabelLocaleID(nameof(TourismOverhaulSetting.HotelWelcomeStock)),
@@ -696,8 +645,8 @@ namespace TourismOverhaul
                 },
                 {
                     m_Setting.GetOptionDescLocaleID(nameof(TourismOverhaulSetting.MaxRebookingsPerUpdate)),
-                    "How many displaced households are rehoused per pass. Higher clears a large " +
-                    "closure faster; lower spreads the work out."
+                    "How quickly displaced households are rehoused. Higher clears a large closure " +
+                    "faster; lower spreads the work out."
                 },
 
                 // ---- D

@@ -54,7 +54,7 @@ namespace TourismOverhaul.Systems
     ///
     /// Every query that treats a LodgingProvider as a hotel asks for more than that component.
     /// LodgingProviderSystem and HotelCapacitySystem both require PropertyRenter, ServiceAvailable
-    /// and ProcessingCompany; the room counts in TourismPanelUISystem and TouristDemandSystem
+    /// and ProcessingCompany; the room counts in TouristDemandSystem (which the panel reads)
     /// require PropertyRenter and Renter. A harbour has none of those, so it is never billed, never
     /// counted as capacity, and never reported as a hotel. The marker component
     /// CruiseTerminalLodging records which buildings we equipped so the provider can be taken off
@@ -228,8 +228,14 @@ namespace TourismOverhaul.Systems
         /// <summary>Set by a load; <see cref="ReportHoldsAfterLoad"/> clears it.</summary>
         private bool m_ReportHoldsAfterLoad;
 
-        /// <summary>Earliest frame the next queue batch may be ordered. Not saved; a reload simply
-        /// allows one batch immediately, which is harmless.</summary>
+        /// <summary>
+        /// Earliest frame the next queue batch may be ordered. Not saved, and reset by every load
+        /// (<see cref="OnGameLoadingComplete"/>), so a reload simply allows one batch immediately.
+        ///
+        /// The reset is not a nicety. This is an absolute frame, and systems outlive a load, so
+        /// loading a city whose frame counter is lower than the last one's left this far in that
+        /// city's future: nobody was ordered until its clock caught up, and the ship sailed empty.
+        /// </summary>
         private uint m_NextBatchFrame;
 
         /// <summary>Per ship on an overstay: fewest people seen ashore, and the frame that low was first seen.</summary>
@@ -280,7 +286,13 @@ namespace TourismOverhaul.Systems
         }
 
         /// <summary>
-        /// Last update's shore-party head count, per ship. Published, not queried on demand.
+        /// The last shore-party sweep's head count, per ship. Published, not queried on demand.
+        ///
+        /// Counted by <see cref="ShorePartyJob"/>, which already visits every party, into
+        /// <see cref="m_SweepAshore"/>, and copied here when the next update collects the sweep. So it
+        /// is refreshed every <see cref="kShorePartyInterval"/> frames rather than every update. It
+        /// used to be a main-thread walk of its own every sixteen frames, and that walk had to wait
+        /// for the game's household jobs first, in every city, with or without a cruise line.
         ///
         /// This used to be a chunk walk that any caller could run, and CruiseDepartureUISystem ran
         /// it from the UIUpdate phase to fill the panel's ashore row. That crashed the game the
@@ -292,18 +304,25 @@ namespace TourismOverhaul.Systems
         ///
         /// The fix is the one the skill states for the frontend and which applies just as well
         /// between two managed systems: publish the answer from the system that already knows it,
-        /// rather than letting the consumer reach in. The count is taken once per update here, where
-        /// the handles are legal, and every reader gets a dictionary lookup. That is also cheaper
-        /// than it was — the walk happened once per docked ship per update *and* once per interface
-        /// frame, and now happens once per update, full stop.
+        /// rather than letting the consumer reach in. The count is taken by this system, where the
+        /// handles are legal, and every reader gets a dictionary lookup.
         /// </summary>
         private readonly Dictionary<Entity, AshoreCount> m_AshoreByShip =
             new Dictionary<Entity, AshoreCount>();
 
-        /// <summary>Calls served since load, and passengers put ashore. For diagnostics.</summary>
-        public int CallsServed { get; private set; }
+        /// <summary>What the sweep in flight counted, per ship; see <see cref="m_AshoreByShip"/>.</summary>
+        private NativeParallelHashMap<Entity, AshoreCount> m_SweepAshore;
 
-        public int PassengersAshore { get; private set; }
+        /// <summary>
+        /// The cruise line's route this update, and its map-edge connection and the waypoint that
+        /// reaches it, found once by <see cref="RefreshCruiseLine"/> and handed to the jobs. Both jobs
+        /// used to derive the connection from the route themselves, per vessel and per party (up to
+        /// three times per party per sweep).
+        /// </summary>
+        private Entity m_LineRoute;
+
+        private Entity m_LineSeaward;
+        private Entity m_LineSeawardWaypoint;
 
         // Short, because holding the ship is a race and the window can be tiny.
         //
@@ -352,6 +371,7 @@ namespace TourismOverhaul.Systems
             m_Renters = GetBufferLookup<Game.Buildings.Renter>(isReadOnly: true);
             m_SweepResults = new NativeArray<int>((int)SweepResult.Count, Allocator.Persistent);
             m_LastPlaces = new NativeParallelHashMap<Entity, LastPlace>(4096, Allocator.Persistent);
+            m_SweepAshore = new NativeParallelHashMap<Entity, AshoreCount>(8, Allocator.Persistent);
             m_ResetTripArchetype = EntityManager.CreateArchetype(
                 ComponentType.ReadWrite<Game.Common.Event>(),
                 ComponentType.ReadWrite<Game.Creatures.ResetTrip>());
@@ -411,37 +431,6 @@ namespace TourismOverhaul.Systems
                 ComponentType.Exclude<Deleted>(),
                 ComponentType.Exclude<Temp>());
         }
-
-        // Where an update's time goes, in Stopwatch ticks, summed until the next report.
-        //
-        // The sweeps are the most expensive thing this mod does in a large city, and "the system costs N ms"
-        // is not actionable: the cost could be the snapshot, the vessel service, or any of the three sweeps,
-        // and they run at different cadences over different numbers of parties. Reported every
-        // kTimingReportUpdates updates so a profiler capture can be read against it.
-        private long m_TicksSnapshot;
-        private long m_TicksServeShips;
-        private long m_TicksWait;
-        private long m_TicksQueue;
-        private long m_TicksHold;
-        private long m_TicksLoading;
-        private long m_TicksReturnParties;
-        private long m_TicksSweepParties;
-        private long m_TicksSweepTerminals;
-        private int m_TimedUpdates;
-        private int m_TimedSweeps;
-        private int m_LastPartiesAshore;
-        private int m_LastVehiclesWalked;
-
-        // Shore parties the sweeps looked at, and how many had lost the harbour as their hotel.
-        // TouristHouseholdBehaviorSystem nulls a tourist's hotel whenever the household is not in
-        // that building's Renter list (:74-92), and cruise parties deliberately are not, so it takes
-        // the anchor away from each party every 1024 frames and the sweep puts it back within 64.
-        // Restored / swept should therefore sit near 1/16; much higher means the anchor is not holding.
-        private int m_PartiesSwept;
-        private int m_AnchorsRestored;
-
-        /// <summary>Updates between timing reports. 256 is about a minute of play at the system's cadence.</summary>
-        private const int kTimingReportUpdates = 256;
 
         // Cached lookups for the per-party sweeps.
         //
@@ -511,8 +500,6 @@ namespace TourismOverhaul.Systems
         /// <summary>Refreshes the cached lookups. Called once per update, and again after a structural change.</summary>
         private void RefreshLookups()
         {
-            long waitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-
             m_HouseholdNeeds.Update(this);
             m_ExpectsPurchases.Update(this);
             m_PathInformations.Update(this);
@@ -574,11 +561,11 @@ namespace TourismOverhaul.Systems
                 return;
             }
 
-            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            long started = TimingStart();
             EntityManager.CompleteDependencyBeforeRW<Components.CruisePassenger>();
             EntityManager.CompleteDependencyBeforeRO<HouseholdCitizen>();
             EntityManager.CompleteDependencyBeforeRO<TouristHousehold>();
-            m_TicksWait += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+            AddTiming(ref m_TicksWait, started);
             m_HouseholdDataReady = true;
         }
 
@@ -590,10 +577,10 @@ namespace TourismOverhaul.Systems
                 return;
             }
 
-            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            long started = TimingStart();
             EntityManager.CompleteDependencyBeforeRO<CurrentRoute>();
             EntityManager.CompleteDependencyBeforeRO<PrefabRef>();
-            m_TicksWait += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+            AddTiming(ref m_TicksWait, started);
             m_RouteDataReady = true;
         }
 
@@ -608,7 +595,7 @@ namespace TourismOverhaul.Systems
             EnsureHouseholdData();
             EnsureRouteData();
 
-            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            long started = TimingStart();
             EntityManager.CompleteDependencyBeforeRO<Target>();
             EntityManager.CompleteDependencyBeforeRO<CurrentTransport>();
             EntityManager.CompleteDependencyBeforeRO<Game.Creatures.CurrentVehicle>();
@@ -619,7 +606,7 @@ namespace TourismOverhaul.Systems
             EntityManager.CompleteDependencyBeforeRO<TripNeeded>();
             EntityManager.CompleteDependencyBeforeRO<CurrentBuilding>();
             EntityManager.CompleteDependencyBeforeRO<Game.Pathfind.PathInformation>();
-            m_TicksWait += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+            AddTiming(ref m_TicksWait, started);
             m_CreatureDataReady = true;
         }
 
@@ -663,9 +650,9 @@ namespace TourismOverhaul.Systems
                 m_Renters = m_Renters,
                 m_Deleted = m_DeletedTags,
                 m_ResetTripArchetype = m_ResetTripArchetype,
-                m_TerminalRooms = Mod.Settings != null
-                    ? math.clamp(Mod.Settings.CruiseShipCapacity, 100, 5000)
-                    : 2000,
+                m_TerminalRooms = CruiseLineSystem.ConfiguredShipCapacity(),
+                m_LineRoute = m_LineRoute,
+                m_LineSeaward = m_LineSeaward,
             };
         }
 
@@ -675,42 +662,98 @@ namespace TourismOverhaul.Systems
             m_VesselJob.Complete();
             m_SweepResults.Dispose();
             m_LastPlaces.Dispose();
+            m_SweepAshore.Dispose();
             m_Observations.Dispose();
             m_HoldRequests.Dispose();
             base.OnDestroy();
         }
 
+        /// <summary>
+        /// Forgets everything this session learned about the world it was in.
+        ///
+        /// Systems outlive a load, and much of what this one keeps is either an absolute frame or
+        /// keyed by an entity of the previous world. Both are wrong in the next one. A frame is
+        /// compared with a counter that may now be far lower: m_NextBatchFrame then blocked the queue
+        /// until the new city's clock caught up, and the ship sailed empty for in-game months, and
+        /// the overstay's remembered frame made `frame - Since` underflow, so the ship stopped
+        /// waiting. An entity is only an index and a version, and the new world reuses both, so a
+        /// remembered ship, line or citizen can name something unrelated. The jobs are finished
+        /// first, because some of these containers are theirs.
+        /// </summary>
         protected override void OnGameLoadingComplete(
             Colossal.Serialization.Entities.Purpose purpose, GameMode mode)
         {
             base.OnGameLoadingComplete(purpose, mode);
+
+            m_SweepJob.Complete();
+            m_VesselJob.Complete();
+
             m_ReportHoldsAfterLoad = mode == GameMode.Game;
+
+            // Absolute frames.
+            m_NextBatchFrame = 0;
+            m_OverstayProgress.Clear();
+
+            // The queue's stall brake and its warning.
+            m_FruitlessBatches = 0;
+            m_WarnedStalledQueue = false;
+
+            // Entities of the previous world, remembered so a warning is written once.
+            m_UnresolvedShip = Entity.Null;
+            m_ReportedEmptyShip = Entity.Null;
+            m_RejectedLine = Entity.Null;
+            m_WarnedTopology = Entity.Null;
+
+            // Per-entity state, and what the jobs last saw and were last asked to do.
+            m_LastPlaces.Clear();
+            m_SweepAshore.Clear();
+            m_AshoreByShip.Clear();
+            m_CruiseConnections.Clear();
+            m_Observations.Clear();
+            m_HoldRequests.Clear();
+            m_LineRoute = Entity.Null;
+            m_LineSeaward = Entity.Null;
+            m_LineSeawardWaypoint = Entity.Null;
+
+            for (int i = 0; i < m_SweepResults.Length; i++)
+            {
+                m_SweepResults[i] = 0;
+            }
+
+            // The previous city's log totals and timings.
+            m_Logged = default;
+            m_LastPartiesAshore = 0;
+            m_LastVehiclesWalked = 0;
+            ResetTiming();
         }
 
         protected override void OnUpdate()
         {
-            // The last sweep was scheduled at least sixteen frames ago, so this is not a wait; it makes
-            // the tags it wrote readable here and logs what it counted.
             // Both jobs were scheduled at least sixteen frames ago, so this is not a wait. It makes
             // what they wrote readable here: the sweep's tags and counts, the vessels' observations.
             m_SweepJob.Complete();
             m_VesselJob.Complete();
-            ReportLastSweep();
+
+            m_Diagnostics = Mod.Settings != null && Mod.Settings.DiagnosticLogging;
+
+            CollectLastSweep();
+
+            if (!m_Diagnostics && m_TimedUpdates != 0)
+            {
+                // Switched off part way through a report: start clean when it is switched back on.
+                ResetTiming();
+            }
 
             RefreshLookups();
 
-            long started = System.Diagnostics.Stopwatch.GetTimestamp();
-            m_TimedUpdates++;
-
-            // Before the early returns, so a panel reading the published count never sees figures
-            // left over from a line that has since been deleted.
-            SnapshotPassengersAshore();
-            m_TicksSnapshot += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+            if (m_Diagnostics)
+            {
+                m_TimedUpdates++;
+            }
 
             if (m_CruiseLineSystem == null || !m_CruiseLineSystem.LineCreated)
             {
-                m_CruiseConnections.Clear();
-                m_Observations.Clear();
+                ForgetCruiseLine();
                 return;
             }
 
@@ -718,22 +761,17 @@ namespace TourismOverhaul.Systems
 
             if (cruiseLinePrefab == Entity.Null)
             {
-                m_CruiseConnections.Clear();
-                m_Observations.Clear();
+                ForgetCruiseLine();
                 return;
             }
 
-            // EnforceOneCruiseLine can add Locked to the line prefab, which is a structural change and
-            // invalidates the lookups taken above.
-            EnforceOneCruiseLine(cruiseLinePrefab);
-            RefreshLookups();
-            RefreshCruiseConnections(cruiseLinePrefab);
+            RefreshCruiseLine(cruiseLinePrefab);
             ReportHoldsAfterLoad();
 
-            started = System.Diagnostics.Stopwatch.GetTimestamp();
+            long started = TimingStart();
             m_LastVehiclesWalked = m_Observations.Length;
             ServeDockedShips(cruiseLinePrefab);
-            m_TicksServeShips += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+            AddTiming(ref m_TicksServeShips, started);
 
             // The shore party is swept on its own, slower cadence.
             //
@@ -749,44 +787,110 @@ namespace TourismOverhaul.Systems
             if (m_SimulationSystem.frameIndex % kShorePartyInterval
                 < (uint)GetUpdateInterval(SystemUpdatePhase.GameSimulation))
             {
-                m_TimedSweeps++;
+                if (m_Diagnostics)
+                {
+                    m_TimedSweeps++;
+                }
 
-                started = System.Diagnostics.Stopwatch.GetTimestamp();
+                started = TimingStart();
 
                 // Buffers are created in the order the three sweeps always recorded into them, so
-                // playback order is unchanged: the party sweep's commands, then the orphaned parties',
-                // then the terminals'. The two small sweeps run here on the main thread first, and the
-                // party sweep is scheduled last — the small ones only read a tag's ship and terminal,
-                // which the party sweep never changes.
+                // playback order is unchanged: the party sweep's commands, then the orphaned
+                // parties', then the terminals'. The orphaned parties are released by the party
+                // sweep's job, into their own buffer; the terminals are swept here on the main
+                // thread before the job is scheduled. They only read a tag's terminal, which the job
+                // never changes.
                 EntityCommandBuffer partyCommands = m_EndFrameBarrier.CreateCommandBuffer();
                 EntityCommandBuffer orphanCommands = m_EndFrameBarrier.CreateCommandBuffer();
                 EntityCommandBuffer terminalCommands = m_EndFrameBarrier.CreateCommandBuffer();
 
-                SweepOrphanedParties(orphanCommands);
-                long afterParties = System.Diagnostics.Stopwatch.GetTimestamp();
-                m_TicksSweepParties += afterParties - started;
-
                 SweepOrphanedTerminals(terminalCommands);
-                long afterTerminals = System.Diagnostics.Stopwatch.GetTimestamp();
-                m_TicksSweepTerminals += afterTerminals - afterParties;
+                long afterTerminals = TimingStart();
+                AddTiming(ref m_TicksSweepTerminals, started);
 
-                ScheduleShorePartySweep(partyCommands);
-                m_TicksReturnParties += System.Diagnostics.Stopwatch.GetTimestamp() - afterTerminals;
+                ScheduleShorePartySweep(partyCommands, orphanCommands);
+                AddTiming(ref m_TicksReturnParties, afterTerminals);
             }
 
             ReportTimingIfDue();
         }
 
         /// <summary>
+        /// No cruise line prefab, so nothing about a line can be known. The published head count goes
+        /// too, so a panel never shows figures left over from a line that has since been deleted.
+        /// </summary>
+        private void ForgetCruiseLine()
+        {
+            m_CruiseConnections.Clear();
+            m_Observations.Clear();
+            m_AshoreByShip.Clear();
+            m_LineRoute = Entity.Null;
+            m_LineSeaward = Entity.Null;
+            m_LineSeawardWaypoint = Entity.Null;
+        }
+
+        /// <summary>
+        /// Takes in what the last shore-party sweep counted: the head count ashore per ship, which is
+        /// published to <see cref="m_AshoreByShip"/>, the parties released because their ship has
+        /// gone, and the log figures. A sweep that did not run leaves the published count as it was.
+        /// </summary>
+        private void CollectLastSweep()
+        {
+            if (m_SweepResults[(int)SweepResult.Ran] == 0)
+            {
+                return;
+            }
+
+            m_AshoreByShip.Clear();
+
+            if (!m_SweepAshore.IsEmpty)
+            {
+                NativeKeyValueArrays<Entity, AshoreCount> counts = m_SweepAshore.GetKeyValueArrays(Allocator.Temp);
+
+                for (int i = 0; i < counts.Length; i++)
+                {
+                    m_AshoreByShip[counts.Keys[i]] = counts.Values[i];
+                }
+
+                counts.Dispose();
+            }
+
+            m_LastPartiesAshore = m_SweepResults[(int)SweepResult.PartiesAshore];
+
+            int released = m_SweepResults[(int)SweepResult.Orphaned];
+
+            if (released > 0)
+            {
+                Mod.Log.Info(
+                    $"Released {released} shore parties whose ship no longer exists; they are "
+                    + "ordinary visitors again and will look for a hotel.");
+            }
+
+            ReportLastSweep();
+        }
+
+        /// <summary>
         /// Schedules the shore-party sweep (<see cref="ShorePartyJob"/>) after the jobs that write what
         /// it reads. Nothing on the main thread waits for it; the next update collects its counts.
+        ///
+        /// It runs over every tagged household rather than only those ashore, because releasing a
+        /// party whose ship has gone has to reach a household that has lost TouristHousehold as well
+        /// (see <see cref="m_CruiseTaggedQuery"/>). That release used to be a main-thread pass of its
+        /// own, which waited for the game's household jobs every 64 frames.
         /// </summary>
-        private void ScheduleShorePartySweep(EntityCommandBuffer commandBuffer)
+        private void ScheduleShorePartySweep(EntityCommandBuffer partyCommands, EntityCommandBuffer orphanCommands)
         {
             if (m_AshoreQuery.IsEmptyIgnoreFilter)
             {
                 // Nobody ashore: the remembered places belong to parties that have gone.
                 m_LastPlaces.Clear();
+            }
+
+            if (m_CruiseTaggedQuery.IsEmptyIgnoreFilter)
+            {
+                // Nobody tagged at all, so there is nothing to sweep and nobody ashore to count.
+                m_AshoreByShip.Clear();
+                m_LastPartiesAshore = 0;
                 return;
             }
 
@@ -795,168 +899,29 @@ namespace TourismOverhaul.Systems
                 m_SweepResults[i] = 0;
             }
 
+            m_SweepAshore.Clear();
+
             m_SweepJob = new ShorePartyJob
             {
                 m_EntityType = GetEntityTypeHandle(),
                 m_PassengerType = GetComponentTypeHandle<Components.CruisePassenger>(isReadOnly: false),
+                m_TouristType = GetComponentTypeHandle<TouristHousehold>(isReadOnly: true),
                 m_Access = BuildShoreAccess(),
-                m_CommandBuffer = commandBuffer,
+                m_CommandBuffer = partyCommands,
+                m_OrphanCommands = orphanCommands,
                 m_Results = m_SweepResults,
                 m_LastPlaces = m_LastPlaces,
+                m_Ashore = m_SweepAshore,
                 m_Frame = m_SimulationSystem.frameIndex,
                 m_LastCall = LastCallFrames(),
                 m_UpdateInterval = (uint)GetUpdateInterval(SystemUpdatePhase.GameSimulation),
-            }.Schedule(m_AshoreQuery, Dependency);
+                m_ClassifyRecalled = m_Diagnostics,
+            }.Schedule(m_CruiseTaggedQuery, Dependency);
 
             m_EndFrameBarrier.AddJobHandleForProducer(m_SweepJob);
             Dependency = m_SweepJob;
         }
 
-        /// <summary>
-        /// Logs the last sweep's summary, on the same conditions as when the sweep logged it itself:
-        /// bursts of recalls or boardings, anyone left behind or gone another way, or every 8192
-        /// frames while anyone is still out.
-        ///
-        /// Stranded is the number that says the return is not working: called back, never aboard,
-        /// sent out of the city when the vessel sailed. The figures after it say which stage lost
-        /// them — walking means the journey is not finishing in time, queued means the pathfinder has
-        /// not answered, idle means the trip was dropped and nothing is bringing them back.
-        /// </summary>
-        /// <summary>Shore-leave events since the last log line.</summary>
-        private struct ShoreLeaveTotals
-        {
-            public int m_Recalled;
-            public int m_Boarded;
-            public int m_Stranded;
-            public int m_LeftOtherWay;
-            public int m_Redirected;
-            public int m_Rehomed;
-            public int m_RehomedAtTerminal;
-        }
-
-        private ShoreLeaveTotals m_Logged;
-
-        private void ReportLastSweep()
-        {
-            if (m_SweepResults[(int)SweepResult.Ran] == 0)
-            {
-                return;
-            }
-
-            int R(SweepResult r) => m_SweepResults[(int)r];
-
-            int recalled = R(SweepResult.Recalled);
-            int boarded = R(SweepResult.Boarded);
-            int stranded = R(SweepResult.Stranded);
-            int leftOtherWay = R(SweepResult.LeftOtherWay);
-            int walking = R(SweepResult.Walking);
-            int queued = R(SweepResult.Queued);
-            int idle = R(SweepResult.Idle);
-            uint frame = (uint)R(SweepResult.Frame);
-
-            m_SweepResults[(int)SweepResult.Ran] = 0;
-            m_PartiesSwept += R(SweepResult.Swept);
-            m_AnchorsRestored += R(SweepResult.AnchorsRestored);
-
-            bool periodic = walking + queued + idle > 0
-                            && frame % 8192u < (uint)GetUpdateInterval(SystemUpdatePhase.GameSimulation);
-
-            // The event counts are summed between lines rather than logged per sweep. Per sweep they
-            // came out about once a second during a recall, and the game's logger reopens its file for
-            // every line: at that rate, with other mods logging as well, it eventually failed to open it
-            // and the next line crashed the game from inside Unity's native logging.
-            m_Logged.m_Recalled += recalled;
-            m_Logged.m_Boarded += boarded;
-            m_Logged.m_Stranded += stranded;
-            m_Logged.m_LeftOtherWay += leftOtherWay;
-            m_Logged.m_Redirected += R(SweepResult.Redirected);
-            m_Logged.m_Rehomed += R(SweepResult.Rehomed);
-            m_Logged.m_RehomedAtTerminal += R(SweepResult.RehomedAtTerminal);
-
-            // Every 8192 frames while anyone is out, and at once when a sailing leaves people behind.
-            if (periodic || stranded > 0)
-            {
-                ShoreLeaveTotals t = m_Logged;
-                m_Logged = default;
-
-                Mod.Log.Info(
-                    $"Cruise shore leave since the last line: {t.m_Recalled} recalled, {t.m_Redirected} turned round "
-                    + $"mid-errand, {t.m_Rehomed} put back where they were, {t.m_RehomedAtTerminal} at the terminal, "
-                    + $"{t.m_Boarded} aboard, {t.m_Stranded} left behind, {t.m_LeftOtherWay} reached the sea by "
-                    + $"another route; still ashore: {walking} walking, "
-                    + $"{queued} queued ({R(SweepResult.AwaitingPath)} waiting on the pathfinder, "
-                    + $"{R(SweepResult.BusyIndoors)} busy indoors, {R(SweepResult.NowhereAtAll)} nowhere), {idle} idle "
-                    + $"(walking: {R(SweepResult.WalkingToShip)} bound for the ship, "
-                    + $"{R(SweepResult.RidingOther)} riding another vehicle, {R(SweepResult.WalkingElsewhere)} elsewhere).");
-            }
-        }
-
-        /// <summary>
-        /// Writes where the last <see cref="kTimingReportUpdates"/> updates went, then starts again.
-        ///
-        /// Milliseconds per update, so the figures can be compared directly with a profiler capture's
-        /// ms-per-frame for this system, plus the number of parties the sweeps had to walk, which is what
-        /// the sweep costs scale with.
-        /// </summary>
-        private void ReportTimingIfDue()
-        {
-            if (m_TimedUpdates < kTimingReportUpdates)
-            {
-                return;
-            }
-
-            double ToMs(long ticks) =>
-                ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency / m_TimedUpdates;
-
-            Mod.Log.Info(
-                $"CruiseVoyage timing over {m_TimedUpdates} updates ({m_TimedSweeps} with sweeps), "
-                + $"{m_LastPartiesAshore} parties ashore, {m_LastVehiclesWalked} vessels walked: "
-                + $"snapshot {ToMs(m_TicksSnapshot):0.000} ms, "
-                + $"serve ships {ToMs(m_TicksServeShips):0.000} ms (decisions and scheduling; the vessels are a job) "
-                + $"(queue {ToMs(m_TicksQueue):0.000}, "
-                + $"hold {ToMs(m_TicksHold):0.000}, loading {ToMs(m_TicksLoading):0.000}), "
-                + $"waiting for jobs {ToMs(m_TicksWait):0.000} ms, "
-                + $"schedule party sweep {ToMs(m_TicksReturnParties):0.000} ms (the sweep itself is a job), "
-                + $"sweep parties {ToMs(m_TicksSweepParties):0.000} ms, "
-                + $"sweep terminals {ToMs(m_TicksSweepTerminals):0.000} ms; "
-                + $"harbour anchors restored {m_AnchorsRestored} of {m_PartiesSwept} parties swept "
-                + $"(~1/16 is the game's own 1024-frame reset) "
-                + "(per update, averaged over all of them)");
-
-            m_TicksSnapshot = 0;
-            m_TicksServeShips = 0;
-            m_TicksWait = 0;
-            m_TicksQueue = 0;
-            m_TicksHold = 0;
-            m_TicksLoading = 0;
-            m_TicksReturnParties = 0;
-            m_TicksSweepParties = 0;
-            m_TicksSweepTerminals = 0;
-            m_TimedUpdates = 0;
-            m_TimedSweeps = 0;
-            m_PartiesSwept = 0;
-            m_AnchorsRestored = 0;
-        }
-
-        /// <summary>
-        /// Keeps the city to one cruise line, running between one map edge and one quay.
-        ///
-        /// Both limits are enforced here rather than in the route tool, because the tool has no idea
-        /// this prefab is special — it is an ordinary TransportLinePrefab as far as the game is
-        /// concerned, and a player can draw as many as they like with as many stops as they like.
-        /// This is the only place that knows better.
-        ///
-        /// The rules exist because everything the feature does assumes them. The queue, the waiting
-        /// figures and the boarding flags are written to *stops*, not to lines, so two cruise lines
-        /// sharing a harbour would fight over the same values every update. And a call is a round
-        /// trip between exactly two places: a third stop has no meaning in it — the vessel would
-        /// load at the map edge, land its complement at whichever quay it reached first, and sail
-        /// past the other with nobody aboard for it.
-        ///
-        /// The oldest line is the one kept. It is the one the player has been running, and its ship
-        /// may be mid-call with a complement ashore; deleting that to keep a line drawn five seconds
-        /// ago would throw away a working voyage.
-        /// </summary>
         /// <summary>
         /// Outside connections the cruise line calls at. Ordinary arrivals must not be spawned at
         /// these — see <see cref="ServesCruiseLine"/>.
@@ -975,83 +940,68 @@ namespace TourismOverhaul.Systems
         /// </summary>
         internal bool ServesCruiseLine(Entity connection) => m_CruiseConnections.Contains(connection);
 
-        /// <summary>Re-derives the cruise line's map-edge connections from its route waypoints.</summary>
-        private void RefreshCruiseConnections(Entity cruiseLinePrefab)
+        /// <summary>
+        /// The one pass over the city's transport lines: keeps the city to one cruise line, re-derives
+        /// the map-edge connections the cruise lines call at, and finds the kept line's own map-edge
+        /// connection for the jobs. This was two passes over every transport line in the city, every
+        /// sixteen frames.
+        ///
+        /// ONE LINE, BETWEEN ONE MAP EDGE AND ONE QUAY
+        ///
+        /// Both limits are enforced here rather than in the route tool, because the tool has no idea
+        /// this prefab is special — it is an ordinary TransportLinePrefab as far as the game is
+        /// concerned, and a player can draw as many as they like with as many stops as they like.
+        /// This is the only place that knows better.
+        ///
+        /// The rules exist because everything the feature does assumes them. The queue, the waiting
+        /// figures and the boarding flags are written to *stops*, not to lines, so two cruise lines
+        /// sharing a harbour would fight over the same values every update. And a call is a round
+        /// trip between exactly two places: a third stop has no meaning in it — the vessel would
+        /// load at the map edge, land its complement at whichever quay it reached first, and sail
+        /// past the other with nobody aboard for it.
+        ///
+        /// The oldest line is the one kept. It is the one the player has been running, and its ship
+        /// may be mid-call with a complement ashore; deleting that to keep a line drawn five seconds
+        /// ago would throw away a working voyage.
+        ///
+        /// The connections are collected from every cruise line, the surplus ones included, as they
+        /// always were: a surplus line is only removed when the command buffer plays back.
+        /// </summary>
+        private void RefreshCruiseLine(Entity cruiseLinePrefab)
         {
             m_CruiseConnections.Clear();
+            m_LineRoute = Entity.Null;
+            m_LineSeaward = Entity.Null;
+            m_LineSeawardWaypoint = Entity.Null;
 
-            if (m_CruiseRouteQuery.IsEmptyIgnoreFilter)
-            {
-                return;
-            }
-
-            NativeArray<Entity> routes = m_CruiseRouteQuery.ToEntityArray(Allocator.Temp);
-
-            for (int r = 0; r < routes.Length; r++)
-            {
-                Entity route = routes[r];
-
-                if (!EntityManager.HasComponent<PrefabRef>(route)
-                    || EntityManager.GetComponentData<PrefabRef>(route).m_Prefab != cruiseLinePrefab
-                    || !EntityManager.HasBuffer<RouteWaypoint>(route))
-                {
-                    continue;
-                }
-
-                DynamicBuffer<RouteWaypoint> waypoints =
-                    EntityManager.GetBuffer<RouteWaypoint>(route, isReadOnly: true);
-
-                for (int i = 0; i < waypoints.Length; i++)
-                {
-                    Entity waypoint = waypoints[i].m_Waypoint;
-
-                    if (waypoint == Entity.Null || !EntityManager.Exists(waypoint)
-                        || !EntityManager.HasComponent<Connected>(waypoint))
-                    {
-                        continue;
-                    }
-
-                    Entity stop = EntityManager.GetComponentData<Connected>(waypoint).m_Connected;
-
-                    if (StopIsOutsideConnection(stop))
-                    {
-                        Entity connection = OutsideConnectionOf(stop);
-
-                        if (connection != Entity.Null)
-                        {
-                            m_CruiseConnections.Add(connection);
-                        }
-                    }
-                }
-            }
-
-            routes.Dispose();
-        }
-
-        private void EnforceOneCruiseLine(Entity cruiseLinePrefab)
-        {
             if (m_CruiseRouteQuery.IsEmptyIgnoreFilter)
             {
                 // No routes at all, so the tool is free.
-                SetToolAvailable(cruiseLinePrefab, true);
+                if (SetToolAvailable(cruiseLinePrefab, true))
+                {
+                    RefreshLookups();
+                }
+
                 return;
             }
 
+            EnsureTopologyData();
+
             NativeArray<Entity> routes = m_CruiseRouteQuery.ToEntityArray(Allocator.Temp);
+            NativeArray<PrefabRef> prefabs = m_CruiseRouteQuery.ToComponentDataArray<PrefabRef>(Allocator.Temp);
             EntityCommandBuffer commandBuffer = m_EndFrameBarrier.CreateCommandBuffer();
+            Entity keep = Entity.Null;
 
             try
             {
-                Entity keep = Entity.Null;
-
                 for (int i = 0; i < routes.Length; i++)
                 {
-                    if (!EntityManager.HasComponent<PrefabRef>(routes[i])
-                        || EntityManager.GetComponentData<PrefabRef>(routes[i]).m_Prefab
-                           != cruiseLinePrefab)
+                    if (prefabs[i].m_Prefab != cruiseLinePrefab)
                     {
                         continue;
                     }
+
+                    CollectCruiseConnections(routes[i]);
 
                     // Lowest index is the earliest created, so the incumbent wins.
                     if (keep == Entity.Null || routes[i].Index < keep.Index)
@@ -1067,21 +1017,131 @@ namespace TourismOverhaul.Systems
 
                     RejectExtraLine(routes[i], commandBuffer);
                 }
-
-                // Take the tool away while a line exists, rather than only cleaning up after one is
-                // drawn. Deleting a player's line the instant they finish it is a poor way to say
-                // "only one of these", and it costs them the drawing.
-                SetToolAvailable(cruiseLinePrefab, keep == Entity.Null);
-
-                if (keep != Entity.Null)
-                {
-                    WarnIfNotAPairOfStops(keep);
-                    UseCruiseShip(keep);
-                }
             }
             finally
             {
+                prefabs.Dispose();
                 routes.Dispose();
+            }
+
+            if (keep != Entity.Null)
+            {
+                m_LineRoute = keep;
+                FindSeawardConnection(keep, out m_LineSeaward, out m_LineSeawardWaypoint);
+            }
+
+            // Take the tool away while a line exists, rather than only cleaning up after one is
+            // drawn. Deleting a player's line the instant they finish it is a poor way to say
+            // "only one of these", and it costs them the drawing.
+            //
+            // Adding Locked is a structural change, which invalidates the lookups; it happens at
+            // most once a session, so the lookups are only taken again when it does.
+            if (SetToolAvailable(cruiseLinePrefab, keep == Entity.Null))
+            {
+                RefreshLookups();
+                EnsureTopologyData();
+            }
+
+            if (keep != Entity.Null)
+            {
+                WarnIfNotAPairOfStops(keep);
+                UseCruiseShip(keep);
+            }
+        }
+
+        /// <summary>
+        /// Waits for the jobs writing a route's waypoints, their stops and the stops' owners, so the
+        /// lookups can be read on the main thread. Nothing in the simulation normally writes these,
+        /// so the wait is usually nothing; EntityManager.GetComponentData made the same wait per read.
+        /// </summary>
+        private void EnsureTopologyData()
+        {
+            long started = TimingStart();
+            EntityManager.CompleteDependencyBeforeRO<RouteWaypoint>();
+            EntityManager.CompleteDependencyBeforeRO<Connected>();
+            EntityManager.CompleteDependencyBeforeRO<Owner>();
+            EntityManager.CompleteDependencyBeforeRO<Game.Objects.OutsideConnection>();
+            AddTiming(ref m_TicksWait, started);
+        }
+
+        /// <summary>Adds the map-edge connections one cruise route calls at to m_CruiseConnections.</summary>
+        private void CollectCruiseConnections(Entity route)
+        {
+            if (!m_RouteWaypoints.HasBuffer(route))
+            {
+                return;
+            }
+
+            DynamicBuffer<RouteWaypoint> waypoints = m_RouteWaypoints[route];
+
+            for (int i = 0; i < waypoints.Length; i++)
+            {
+                Entity waypoint = waypoints[i].m_Waypoint;
+
+                if (waypoint == Entity.Null || !m_Entities.Exists(waypoint) || !m_Connected.HasComponent(waypoint))
+                {
+                    continue;
+                }
+
+                Entity stop = m_Connected[waypoint].m_Connected;
+
+                if (!StopTopology.IsOutsideConnection(stop, ref m_Owners, ref m_OutsideConnections, ref m_Entities))
+                {
+                    continue;
+                }
+
+                Entity connection = StopTopology.OutsideConnectionOf(
+                    stop, ref m_Owners, ref m_OutsideConnections, ref m_Entities);
+
+                if (connection != Entity.Null)
+                {
+                    m_CruiseConnections.Add(connection);
+                }
+            }
+        }
+
+        /// <summary>
+        /// A route's map-edge connection and the waypoint that reaches it: the first waypoint whose
+        /// stop sits in an outside connection. The same walk the jobs made for themselves, per vessel
+        /// and per party, before it was done here once per update.
+        /// </summary>
+        private void FindSeawardConnection(Entity route, out Entity connection, out Entity seawardWaypoint)
+        {
+            connection = Entity.Null;
+            seawardWaypoint = Entity.Null;
+
+            if (!m_RouteWaypoints.HasBuffer(route))
+            {
+                return;
+            }
+
+            DynamicBuffer<RouteWaypoint> waypoints = m_RouteWaypoints[route];
+
+            for (int i = 0; i < waypoints.Length; i++)
+            {
+                Entity waypoint = waypoints[i].m_Waypoint;
+
+                if (waypoint == Entity.Null || !m_Entities.Exists(waypoint) || !m_Connected.HasComponent(waypoint))
+                {
+                    continue;
+                }
+
+                Entity stop = m_Connected[waypoint].m_Connected;
+
+                if (stop == Entity.Null || !m_Entities.Exists(stop))
+                {
+                    continue;
+                }
+
+                Entity found = StopTopology.OutsideConnectionOf(
+                    stop, ref m_Owners, ref m_OutsideConnections, ref m_Entities);
+
+                if (found != Entity.Null)
+                {
+                    connection = found;
+                    seawardWaypoint = waypoint;
+                    return;
+                }
             }
         }
 
@@ -1093,26 +1153,31 @@ namespace TourismOverhaul.Systems
         /// to add and remove, and toggling it causes no structural change at all. That matters for
         /// something evaluated every update.
         ///
-        /// This is the half of the limit the player actually experiences. EnforceOneCruiseLine
+        /// This is the half of the limit the player actually experiences. RefreshCruiseLine
         /// removing a surplus line is the backstop for a save that already has two, or for a line
         /// that appears by some route this does not cover; on its own it would mean letting someone
         /// draw a line and then deleting it, which is a poor way to say "only one of these".
+        ///
+        /// Returns true only when Locked had to be added, the one structural change here.
         /// </summary>
-        private void SetToolAvailable(Entity prefab, bool available)
+        private bool SetToolAvailable(Entity prefab, bool available)
         {
             if (prefab == Entity.Null || !EntityManager.Exists(prefab))
             {
-                return;
+                return false;
             }
+
+            bool added = false;
 
             if (!EntityManager.HasComponent<Locked>(prefab))
             {
                 if (available)
                 {
-                    return;
+                    return false;
                 }
 
                 EntityManager.AddComponent<Locked>(prefab);
+                added = true;
             }
 
             if (EntityManager.IsComponentEnabled<Locked>(prefab) == available)
@@ -1124,6 +1189,8 @@ namespace TourismOverhaul.Systems
                         ? "Cruise line tool available again; no cruise line is drawn."
                         : "Cruise line tool hidden; a city runs one cruise line.");
             }
+
+            return added;
         }
 
         /// <summary>
@@ -1194,13 +1261,12 @@ namespace TourismOverhaul.Systems
         /// </summary>
         private void WarnIfNotAPairOfStops(Entity route)
         {
-            if (route == m_WarnedTopology || !EntityManager.HasBuffer<RouteWaypoint>(route))
+            if (route == m_WarnedTopology || !m_RouteWaypoints.HasBuffer(route))
             {
                 return;
             }
 
-            DynamicBuffer<RouteWaypoint> waypoints =
-                EntityManager.GetBuffer<RouteWaypoint>(route, isReadOnly: true);
+            DynamicBuffer<RouteWaypoint> waypoints = m_RouteWaypoints[route];
 
             if (waypoints.Length < 2)
             {
@@ -1214,14 +1280,14 @@ namespace TourismOverhaul.Systems
                 Entity waypoint = waypoints[i].m_Waypoint;
 
                 if (waypoint == Entity.Null
-                    || !EntityManager.Exists(waypoint)
-                    || !EntityManager.HasComponent<Connected>(waypoint))
+                    || !m_Entities.Exists(waypoint)
+                    || !m_Connected.HasComponent(waypoint))
                 {
                     continue;
                 }
 
-                if (StopIsOutsideConnection(
-                        EntityManager.GetComponentData<Connected>(waypoint).m_Connected))
+                if (StopTopology.IsOutsideConnection(
+                        m_Connected[waypoint].m_Connected, ref m_Owners, ref m_OutsideConnections, ref m_Entities))
                 {
                     outside++;
                 }
@@ -1262,7 +1328,7 @@ namespace TourismOverhaul.Systems
         ///
         /// Nulling rather than removing, deliberately. Entity.Null is always representable, this
         /// runs inside the Serialize phase where a structural change is the last thing wanted, and
-        /// SweepOrphanedParties has already taken the component off anything genuinely orphaned on
+        /// the shore-party sweep has already taken the component off anything genuinely orphaned on
         /// an ordinary update. What reaches here is the narrow case of a reference that went stale
         /// since that sweep last ran, and for that, blanking the field is enough.
         /// </summary>
@@ -1365,87 +1431,6 @@ namespace TourismOverhaul.Systems
         }
 
         /// <summary>
-        /// Releases shore parties whose ship has gone, so none is left tagged for ever.
-        ///
-        /// The tag is what holds a party out of the hotel system and counts it against a vessel, and
-        /// every path that ends a visit needs that vessel: the recall targets the ship's connection,
-        /// and the write-off reads the ship's departure frame. So a party whose ship the player has
-        /// deleted is not merely stale — it is stuck, permanently ashore, permanently swept, and
-        /// permanently holding a reference this mod then writes into every save.
-        ///
-        /// Returning them to ordinary visitors is the honest recovery: the tag comes off, the
-        /// harbour anchor comes off with it, and TouristTargetSearchSystem gives them a hotel to
-        /// look for on its next pass, the same as any other arrival. They came ashore, their ship
-        /// left without them, and now they need a room.
-        ///
-        /// A party still at sea is not orphaned and must not be caught here. Its ship is real and
-        /// its terminal is deliberately null until the vessel docks — the sentinel
-        /// the shore-party sweep reads for exactly that — so the ship, not the terminal, is what
-        /// this tests.
-        /// </summary>
-        private void SweepOrphanedParties(EntityCommandBuffer commandBuffer)
-        {
-            EnsureHouseholdData();
-
-            if (m_CruiseTaggedQuery.IsEmptyIgnoreFilter)
-            {
-                return;
-            }
-
-            NativeArray<Entity> parties = m_CruiseTaggedQuery.ToEntityArray(Allocator.Temp);
-            NativeArray<Components.CruisePassenger> passengers =
-                m_CruiseTaggedQuery.ToComponentDataArray<Components.CruisePassenger>(Allocator.Temp);
-
-            int released = 0;
-
-            try
-            {
-                for (int i = 0; i < parties.Length; i++)
-                {
-                    Entity ship = passengers[i].m_Ship;
-
-                    if (ship != Entity.Null
-                        && EntityManager.Exists(ship)
-                        && !m_DeletedTags.HasComponent(ship))
-                    {
-                        continue;
-                    }
-
-                    commandBuffer.RemoveComponent<Components.CruisePassenger>(parties[i]);
-
-                    // Their anchor was the terminal, and it is no longer theirs to hold. Cleared so
-                    // TouristHouseholdBehaviorSystem marks them LodgingSeeker and they look for a
-                    // room like any other visitor, rather than keeping a hotel that is a harbour.
-                    if (m_TouristHouseholds.HasComponent(parties[i]))
-                    {
-                        TouristHousehold tourist =
-                            m_TouristHouseholds[parties[i]];
-
-                        if (tourist.m_Hotel == passengers[i].m_Terminal)
-                        {
-                            tourist.m_Hotel = Entity.Null;
-                            commandBuffer.SetComponent(parties[i], tourist);
-                        }
-                    }
-
-                    released++;
-                }
-            }
-            finally
-            {
-                passengers.Dispose();
-                parties.Dispose();
-            }
-
-            if (released > 0)
-            {
-                Mod.Log.Info(
-                    $"Released {released} shore parties whose ship no longer exists; they are "
-                    + "ordinary visitors again and will look for a hotel.");
-            }
-        }
-
-        /// <summary>
         /// Strips the stand-in lodging from terminals no live call is using.
         ///
         /// ReleaseTerminalLodging covers the ordinary path, where the call ends and the ship sails.
@@ -1461,8 +1446,8 @@ namespace TourismOverhaul.Systems
         /// </summary>
         private void SweepOrphanedTerminals(EntityCommandBuffer commandBuffer)
         {
-            EnsureHouseholdData();
-
+            // Checked before anything waits. ToComponentDataArray waits for the writers of the tag
+            // and the call itself, and those are only ever this system's own jobs.
             if (m_EquippedTerminalQuery.IsEmptyIgnoreFilter)
             {
                 return;
@@ -1565,15 +1550,15 @@ namespace TourismOverhaul.Systems
                         continue;
                     }
 
-                    long queueStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                    long queueStarted = TimingStart();
                     MaintainCruiseQueue(vehicle, seen, frame, commandBuffer, created);
-                    m_TicksQueue += System.Diagnostics.Stopwatch.GetTimestamp() - queueStarted;
+                    AddTiming(ref m_TicksQueue, queueStarted);
 
                     if (EntityManager.HasComponent<Components.CruiseCall>(vehicle))
                     {
-                        long holdStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                        long holdStarted = TimingStart();
                         HoldShipUntilReboard(vehicle, seen, frame, commandBuffer);
-                        m_TicksHold += System.Diagnostics.Stopwatch.GetTimestamp() - holdStarted;
+                        AddTiming(ref m_TicksHold, holdStarted);
                         continue;
                     }
 
@@ -1588,9 +1573,9 @@ namespace TourismOverhaul.Systems
 
                         if (!spent || (seen.m_Alongside && seen.m_AtOutsideConnection))
                         {
-                            long loadStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                            long loadStarted = TimingStart();
                             ContinueLoading(vehicle, seen, frame);
-                            m_TicksLoading += System.Diagnostics.Stopwatch.GetTimestamp() - loadStarted;
+                            AddTiming(ref m_TicksLoading, loadStarted);
                             continue;
                         }
                     }
@@ -1622,9 +1607,9 @@ namespace TourismOverhaul.Systems
 
                     if (seen.m_AtOutsideConnection)
                     {
-                        long beginStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                        long beginStarted = TimingStart();
                         BeginLoading(vehicle, seen, frame, commandBuffer);
-                        m_TicksLoading += System.Diagnostics.Stopwatch.GetTimestamp() - beginStarted;
+                        AddTiming(ref m_TicksLoading, beginStarted);
                         continue;
                     }
 
@@ -1673,6 +1658,9 @@ namespace TourismOverhaul.Systems
                 m_Observations = m_Observations,
                 m_CommandBuffer = m_EndFrameBarrier.CreateCommandBuffer(),
                 m_CruiseLinePrefab = cruiseLinePrefab,
+                m_LineRoute = m_LineRoute,
+                m_LineSeaward = m_LineSeaward,
+                m_LineSeawardWaypoint = m_LineSeawardWaypoint,
                 m_Frame = frame,
                 m_ShoreLeave = ShoreLeaveFrames(),
                 m_LastCall = LastCallFrames(),
@@ -1769,9 +1757,6 @@ namespace TourismOverhaul.Systems
             // then re-asserts it every update of the call.
             RequestHold(vehicle, reboard);
 
-            CallsServed++;
-            PassengersAshore += placed;
-
             Mod.Log.Info(
                 $"Cruise call at terminal {terminal.Index}: {placed} parties came off the ship, "
                 + $"shore leave {shoreLeave} frames, "
@@ -1827,7 +1812,10 @@ namespace TourismOverhaul.Systems
                 $"Cruise loading at outside connection {seen.m_Stop.Index}: {seen.m_OutboundAboard} aboard of "
                 + $"{capacity} the vessel can hold.");
 
-            LogBoardingHolders(vehicle);
+            if (m_Diagnostics)
+            {
+                LogBoardingHolders(vehicle);
+            }
 
             // Held from this update's VesselJob; from the next one on, the job holds to the
             // manifest's deadline itself.
@@ -1915,7 +1903,10 @@ namespace TourismOverhaul.Systems
                           + $"its dwell would have ended, {seen.m_Waiting} still queued.");
 
             // The other half of the pair started in BeginLoading.
-            LogBoardingHolders(vehicle);
+            if (m_Diagnostics)
+            {
+                LogBoardingHolders(vehicle);
+            }
         }
 
         /// <summary>
@@ -2061,9 +2052,13 @@ namespace TourismOverhaul.Systems
             // stop that costs what the city quay costs whatever the standing rule is doing.
             created.Clear();
 
+            // CreateTouristHouseholdsAt returns the parties it created, one per entry in `created`.
+            // This used to be doubled, which did nothing but double the party count in the log line
+            // below: the people ordered are bounded by the shortfall passed in, and `expected` is
+            // the head count. Nothing else reads it.
             int placed = m_DemandSystem.CreateTouristHouseholdsAt(
                 connection, math.min(shortfall, kTopUpBatch), kArrivalModeShip, commandBuffer,
-                created, out int expected) * 2;
+                created, out int expected);
 
             if (placed <= 0)
             {
@@ -2075,113 +2070,6 @@ namespace TourismOverhaul.Systems
             Mod.Log.Info(
                 $"Cruise queue at outside connection {connection.Index}: {waiting} waiting, "
                 + $"created {placed} parties expecting {expected} people.");
-        }
-
-        /// <summary>The entity in a stop's owner chain that carries OutsideConnection.</summary>
-        private Entity OutsideConnectionOf(Entity stop)
-        {
-            Entity walk = stop;
-
-            for (int hop = 0; hop < 8; hop++)
-            {
-                if (EntityManager.HasComponent<Game.Objects.OutsideConnection>(walk))
-                {
-                    return walk;
-                }
-
-                if (!EntityManager.HasComponent<Owner>(walk))
-                {
-                    return Entity.Null;
-                }
-
-                Entity owner = EntityManager.GetComponentData<Owner>(walk).m_Owner;
-
-                if (owner == Entity.Null || !EntityManager.Exists(owner))
-                {
-                    return Entity.Null;
-                }
-
-                walk = owner;
-            }
-
-            return Entity.Null;
-        }
-
-        /// <summary>Whether a stop, or anything that owns it, is an outside connection.</summary>
-        private bool StopIsOutsideConnection(Entity stop)
-        {
-            if (stop == Entity.Null || !EntityManager.Exists(stop))
-            {
-                return false;
-            }
-
-            Entity walk = stop;
-
-            for (int hop = 0; hop < 8; hop++)
-            {
-                if (EntityManager.HasComponent<Game.Objects.OutsideConnection>(walk))
-                {
-                    return true;
-                }
-
-                if (!EntityManager.HasComponent<Owner>(walk))
-                {
-                    return false;
-                }
-
-                Entity owner = EntityManager.GetComponentData<Owner>(walk).m_Owner;
-
-                if (owner == Entity.Null || !EntityManager.Exists(owner))
-                {
-                    return false;
-                }
-
-                walk = owner;
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// Who is aboard, by kind — the figure that says whether the pier kept its seats for the
-        /// complement. Walked once per call, when it closes.
-        /// </summary>
-        private string ManifestBreakdown(Entity vehicle)
-        {
-            EnsureCreatureData();
-
-            if (!m_PassengerBuffers.HasBuffer(vehicle))
-            {
-                return "manifest unavailable";
-            }
-
-            DynamicBuffer<Passenger> manifest = m_PassengerBuffers[vehicle];
-            int cruise = 0, tourists = 0, residents = 0, other = 0;
-
-            for (int i = 0; i < manifest.Length; i++)
-            {
-                Entity household = HouseholdOf(manifest[i].m_Passenger);
-
-                if (household == Entity.Null)
-                {
-                    other++;
-                }
-                else if (m_CruisePassengers.HasComponent(household))
-                {
-                    cruise++;
-                }
-                else if (m_TouristHouseholds.HasComponent(household))
-                {
-                    tourists++;
-                }
-                else
-                {
-                    residents++;
-                }
-            }
-
-            return $"aboard {manifest.Length}: {cruise} cruise passengers, {tourists} other tourists, "
-                + $"{residents} residents, {other} unidentified";
         }
 
         /// <summary>
@@ -2221,28 +2109,11 @@ namespace TourismOverhaul.Systems
                 : 0;
         }
 
+        /// <summary>The Cruise ship passengers setting, capped at what this vessel can hold.</summary>
         private int CruiseCapacity(Entity vehicle)
         {
-            int wanted = Mod.Settings != null
-                ? math.clamp(Mod.Settings.CruiseShipCapacity, 100, 5000)
-                : 2000;
-
-            if (!EntityManager.HasComponent<PrefabRef>(vehicle))
-            {
-                return wanted;
-            }
-
-            Entity prefab = EntityManager.GetComponentData<PrefabRef>(vehicle).m_Prefab;
-
-            if (prefab == Entity.Null
-                || !EntityManager.Exists(prefab)
-                || !EntityManager.HasComponent<PublicTransportVehicleData>(prefab))
-            {
-                return wanted;
-            }
-
-            int authored = EntityManager.GetComponentData<PublicTransportVehicleData>(prefab)
-                .m_PassengerCapacity;
+            int wanted = CruiseLineSystem.ConfiguredShipCapacity();
+            int authored = VesselCapacity(vehicle);
 
             return authored > 0 ? math.min(wanted, authored) : wanted;
         }
@@ -2475,182 +2346,6 @@ namespace TourismOverhaul.Systems
         }
 
         /// <summary>
-        /// Says what was in the ship's passenger buffer when it arrived carrying nobody.
-        ///
-        /// Two states look identical from the quayside and need different fixes:
-        ///
-        ///   buffer empty — nobody ever boarded. Note the buffer itself is not saved:
-        ///     Game.Vehicles.Passenger is IEmptySerializable and
-        ///     Game.Serialization.PassengerSystem:36-53 rebuilds it after load by walking every
-        ///     entity with CurrentVehicle or CurrentTransport. Game.Creatures.CurrentVehicle *is*
-        ///     serialized, so a properly boarded creature comes back — an empty buffer after a
-        ///     reload therefore says the creature never had CurrentVehicle, not that the buffer
-        ///     was lost.
-        ///
-        ///   buffer populated — people are aboard but none of them are ours, so the vessel is
-        ///     carrying ordinary transit passengers and no cruise party came in on it.
-        /// </summary>
-        private void ReportEmptyDisembark(Entity vehicle)
-        {
-            EnsureCreatureData();
-
-            int inBuffer = 0;
-            int ours = 0;
-            int missing = 0;
-
-            if (m_PassengerBuffers.HasBuffer(vehicle))
-            {
-                DynamicBuffer<Passenger> manifest =
-                    m_PassengerBuffers[vehicle];
-
-                inBuffer = manifest.Length;
-
-                for (int i = 0; i < manifest.Length; i++)
-                {
-                    Entity creature = manifest[i].m_Passenger;
-
-                    if (creature == Entity.Null || !EntityManager.Exists(creature))
-                    {
-                        missing++;
-                        continue;
-                    }
-
-                    if (IsCruiseCreature(creature))
-                    {
-                        ours++;
-                    }
-                }
-            }
-
-            Mod.Log.Warn(
-                $"  passenger buffer holds {inBuffer} entries, {ours} of them this mod's, "
-                + $"{missing} pointing at entities that no longer exist.");
-        }
-
-        /// <summary>Whether a creature belongs to one of this mod's cruise parties.</summary>
-        private bool IsCruiseCreature(Entity creature)
-        {
-            EnsureCreatureData();
-
-            if (!m_Residents.HasComponent(creature))
-            {
-                return false;
-            }
-
-            Entity citizen = m_Residents[creature].m_Citizen;
-
-            if (citizen == Entity.Null
-                || !EntityManager.Exists(citizen)
-                || !m_HouseholdMembers.HasComponent(citizen))
-            {
-                return false;
-            }
-
-            Entity household = m_HouseholdMembers[citizen].m_Household;
-
-            return household != Entity.Null
-                   && EntityManager.Exists(household)
-                   && m_CruisePassengers.HasComponent(household);
-        }
-
-        /// <summary>
-        /// Writes out every stop on a cruise route and what the mod makes of it.
-        ///
-        /// Logged only when a ship arrives carrying nobody, because that has two very different
-        /// causes and they are indistinguishable from the quayside: either the line never reaches a
-        /// map edge, so there was nowhere to load — the game shows its own "Not connected to the
-        /// Outside Connections" warning in that case — or it does reach one and this system failed
-        /// to recognise it. The first is the player's to fix by redrawing the line; the second is
-        /// mine. One line per stop settles which.
-        /// </summary>
-        private void LogRouteTopology(Entity vehicle)
-        {
-            if (!EntityManager.HasComponent<CurrentRoute>(vehicle))
-            {
-                return;
-            }
-
-            Entity route = EntityManager.GetComponentData<CurrentRoute>(vehicle).m_Route;
-
-            if (route == Entity.Null
-                || !EntityManager.Exists(route)
-                || !EntityManager.HasBuffer<RouteWaypoint>(route))
-            {
-                Mod.Log.Warn("  cruise route has no waypoints at all.");
-                return;
-            }
-
-            DynamicBuffer<RouteWaypoint> waypoints =
-                EntityManager.GetBuffer<RouteWaypoint>(route, isReadOnly: true);
-
-            int outsideConnections = 0;
-
-            Mod.Log.Info($"  cruise route stops ({waypoints.Length} waypoints):");
-
-            for (int i = 0; i < waypoints.Length; i++)
-            {
-                Entity waypoint = waypoints[i].m_Waypoint;
-
-                if (waypoint == Entity.Null || !EntityManager.Exists(waypoint))
-                {
-                    Mod.Log.Info($"    [{i}] waypoint missing");
-                    continue;
-                }
-
-                if (!EntityManager.HasComponent<Connected>(waypoint))
-                {
-                    Mod.Log.Info($"    [{i}] waypoint {waypoint.Index}: not connected to a stop");
-                    continue;
-                }
-
-                Entity stop = EntityManager.GetComponentData<Connected>(waypoint).m_Connected;
-
-                if (stop == Entity.Null || !EntityManager.Exists(stop))
-                {
-                    Mod.Log.Info($"    [{i}] waypoint {waypoint.Index}: stop missing");
-                    continue;
-                }
-
-                Entity owner = EntityManager.HasComponent<Owner>(stop)
-                    ? EntityManager.GetComponentData<Owner>(stop).m_Owner
-                    : Entity.Null;
-
-                bool isOutside =
-                    EntityManager.HasComponent<Game.Objects.OutsideConnection>(stop)
-                    || (owner != Entity.Null
-                        && EntityManager.Exists(owner)
-                        && EntityManager.HasComponent<Game.Objects.OutsideConnection>(owner));
-
-                if (isOutside)
-                {
-                    outsideConnections++;
-                }
-
-                Mod.Log.Info(
-                    $"    [{i}] stop {stop.Index}, owner {owner.Index}, "
-                    + $"outside connection: {isOutside}, "
-                    + $"boarding component: {EntityManager.HasComponent<BoardingVehicle>(stop)}");
-            }
-
-            if (outsideConnections == 0)
-            {
-                Mod.Log.Warn(
-                    "  no stop on this cruise line is an outside connection, so there is nowhere "
-                    + "to load passengers. Draw the line out to a sea connection at the map edge — "
-                    + "the game shows the same thing as \"Not connected to the Outside "
-                    + "Connections\" on the line panel.");
-            }
-        }
-
-        /// <summary>
-        /// Citizens ashore from a given ship, for the panel.
-        ///
-        /// A dictionary lookup against the snapshot taken in this system's own update. It touches
-        /// no ECS state at all, which is the point: it is called from CruiseDepartureUISystem in the
-        /// UIUpdate phase, and anything that resolved a chunk or a type handle from there would be
-        /// reaching into another system's state. See <see cref="m_AshoreByShip"/>.
-        /// </summary>
-        /// <summary>
         /// The vessel with an open call on the same route as the given one, if there is one.
         ///
         /// Selecting a ship in the world does not reliably hand back the entity this mod put the
@@ -2700,96 +2395,18 @@ namespace TourismOverhaul.Systems
             return Entity.Null;
         }
 
+        /// <summary>
+        /// Citizens ashore from a given ship, for the panel.
+        ///
+        /// A dictionary lookup against the count this system published from its last shore-party
+        /// sweep. It touches no ECS state at all, which is the point: it is called from
+        /// CruiseDepartureUISystem in the UIUpdate phase, and anything that resolved a chunk or a
+        /// type handle from there would be reaching into another system's state. See
+        /// <see cref="m_AshoreByShip"/>.
+        /// </summary>
         public int CountAshoreFor(Entity vehicle)
         {
             return m_AshoreByShip.TryGetValue(vehicle, out AshoreCount count) ? count.m_People : 0;
-        }
-
-        /// <summary>
-        /// Counts every shore party once, grouped by the ship it belongs to.
-        ///
-        /// One pass over the cruise households per update. The chunk walk is legal here and only
-        /// here, because these type handles belong to this system and this is its update.
-        /// </summary>
-        private void SnapshotPassengersAshore()
-        {
-            EnsureHouseholdData();
-
-            m_AshoreByShip.Clear();
-            m_LastPartiesAshore = 0;
-
-            if (m_AshoreQuery.IsEmptyIgnoreFilter)
-            {
-                return;
-            }
-
-            ComponentTypeHandle<Components.CruisePassenger> passengerHandle =
-                GetComponentTypeHandle<Components.CruisePassenger>(isReadOnly: true);
-            BufferTypeHandle<HouseholdCitizen> citizenHandle =
-                GetBufferTypeHandle<HouseholdCitizen>(isReadOnly: true);
-
-            NativeArray<ArchetypeChunk> chunks = m_AshoreQuery.ToArchetypeChunkArray(Allocator.Temp);
-
-            try
-            {
-                for (int c = 0; c < chunks.Length; c++)
-                {
-                    ArchetypeChunk chunk = chunks[c];
-
-                    NativeArray<Components.CruisePassenger> passengers =
-                        chunk.GetNativeArray(ref passengerHandle);
-
-                    // Guarded, not assumed. chunk.GetBufferAccessor on a chunk without the buffer
-                    // returns a default accessor rather than failing, and the default throws on
-                    // indexing — the latent crash the notes record for CleanUpLeakedHouseholds.
-                    bool hasCitizens = chunk.Has(ref citizenHandle);
-                    BufferAccessor<HouseholdCitizen> citizens =
-                        hasCitizens ? chunk.GetBufferAccessor(ref citizenHandle) : default;
-
-                    for (int i = 0; i < passengers.Length; i++)
-                    {
-                        Entity ship = passengers[i].m_Ship;
-
-                        if (ship == Entity.Null)
-                        {
-                            continue;
-                        }
-
-                        // Ashore means still out in the city. A homeward party has reached the quay
-                        // and been sent on to the ship, so counting it makes the figure a tally of
-                        // everyone the call has ever landed rather than of who is still to come
-                        // back — it would then only fall when the vessel reached the map edge, long
-                        // after the interesting part.
-                        //
-                        // They keep the tag because it is what holds their lodging anchor while they
-                        // board, which is precisely why the count has to exclude them explicitly.
-                        if (passengers[i].m_Homeward != 0)
-                        {
-                            continue;
-                        }
-
-                        m_AshoreByShip.TryGetValue(ship, out AshoreCount count);
-
-                        int occupants = hasCitizens ? citizens[i].Length : 0;
-
-                        if (occupants == 0)
-                        {
-                            count.m_EmptyParties++;
-                        }
-                        else
-                        {
-                            count.m_People += occupants;
-                        }
-
-                        m_AshoreByShip[ship] = count;
-                        m_LastPartiesAshore++;
-                    }
-                }
-            }
-            finally
-            {
-                chunks.Dispose();
-            }
         }
 
         /// <summary>
@@ -2917,9 +2534,13 @@ namespace TourismOverhaul.Systems
                         + (ashorePeople > 0 ? " (nobody else got back for a while, or the wait hit its limit)." : "."));
                 }
 
+                // m_PartyCount is how many parties the call put ashore, not how many came back.
+                // The manifest breakdown walks every passenger and waits for the creature jobs to
+                // do it, so it is only written with diagnostic logging on.
                 Mod.Log.Info(
                     $"Cruise call closed at terminal {call.m_Terminal.Index}; "
-                    + $"{call.m_PartyCount} parties reboarded; {ManifestBreakdown(vehicle)}.");
+                    + $"{call.m_PartyCount} parties had come ashore"
+                    + (m_Diagnostics ? $"; {ManifestBreakdown(vehicle)}." : "."));
 
                 return;
             }
@@ -2958,193 +2579,6 @@ namespace TourismOverhaul.Systems
             }
 
             return frame - progress.Since < kOverstayStallFrames;
-        }
-
-        /// <summary>
-        /// Logs every held ship's hold on the first update after a load. The one measured early
-        /// departure came in the first minute after one; this records the state it left from.
-        /// </summary>
-        private void ReportHoldsAfterLoad()
-        {
-            if (!m_ReportHoldsAfterLoad)
-            {
-                return;
-            }
-
-            m_ReportHoldsAfterLoad = false;
-
-            if (m_ActiveCallQuery.IsEmptyIgnoreFilter)
-            {
-                return;
-            }
-
-            NativeArray<Entity> ships = m_ActiveCallQuery.ToEntityArray(Allocator.Temp);
-
-            for (int i = 0; i < ships.Length; i++)
-            {
-                Entity vehicle = ships[i];
-                Components.CruiseCall call =
-                    EntityManager.GetComponentData<Components.CruiseCall>(vehicle);
-                Game.Vehicles.PublicTransport transport =
-                    EntityManager.GetComponentData<Game.Vehicles.PublicTransport>(vehicle);
-
-                string path = EntityManager.HasComponent<Game.Pathfind.PathOwner>(vehicle)
-                    ? EntityManager.GetComponentData<Game.Pathfind.PathOwner>(vehicle).m_State.ToString()
-                    : "none";
-                string lane = EntityManager.HasComponent<Game.Vehicles.WatercraftCurrentLane>(vehicle)
-                    ? EntityManager.GetComponentData<Game.Vehicles.WatercraftCurrentLane>(vehicle).m_LaneFlags.ToString()
-                    : "none";
-                Entity target = EntityManager.HasComponent<Target>(vehicle)
-                    ? EntityManager.GetComponentData<Target>(vehicle).m_Target
-                    : Entity.Null;
-
-                Mod.Log.Info(
-                    $"After load: cruise ship {vehicle.Index} on call at terminal {call.m_Terminal.Index} "
-                    + $"(reboard {call.m_ReboardFrame}, now {m_SimulationSystem.frameIndex}): "
-                    + $"state {transport.m_State}, departure {transport.m_DepartureFrame}, "
-                    + $"path {path}, lane {lane}, target {target.Index}.");
-
-                LogBoardingHolders(vehicle);
-            }
-
-            ships.Dispose();
-        }
-
-        /// <summary>
-        /// Records, once per call, why the hold stopped applying.
-        ///
-        /// The previous version of this check could not fire at all. It was reached only after
-        /// atOwnTerminal had been confirmed, and atOwnTerminal implies the Boarding flag is set,
-        /// while the check itself required that flag to be clear — so a ship leaving early was
-        /// silent, and the handover's account of this fault was written from an earlier build.
-        ///
-        /// There are four ways a vessel can leave a stop the mod has pushed m_DepartureFrame on, and
-        /// each leaves a different fingerprint. Guessing between them costs a build-and-look round
-        /// each; the readings below separate them in one:
-        ///
-        ///   BoardingVehicle no longer names the ship — StopBoarding:797-800 sets its flag from the
-        ///     stop, and when that flag is false the departure-frame test at :807 is skipped
-        ///     entirely and :850 clears Boarding regardless of the hold. The hold never applied.
-        ///     BoardingVehicleSystem nulls that field on every stop in the city whenever any
-        ///     waypoint is Updated or Deleted, which would explain why this is intermittent.
-        ///
-        ///   PathOwner failed, or the target no longer exists — the forced stop at :255-259, which
-        ///     passes forcedStop: true and skips the whole departure-frame block.
-        ///
-        ///   Lane flags without EndOfPath|EndReached — the forced stop at :316-318, same bypass,
-        ///     reached because the vessel is no longer at the end of its path.
-        ///
-        ///   m_DepartureFrame below the reboard frame — BeginBoarding:388 overwrote the hold and
-        ///     this system's next scan had not yet put it back.
-        /// </summary>
-        private void ReportEscape(
-            Entity vehicle,
-            ref Components.CruiseCall call,
-            uint frame,
-            VesselObservation seen)
-        {
-            if (call.m_Escaped != 0)
-            {
-                return;
-            }
-
-            call.m_Escaped = 1;
-            EntityManager.SetComponentData(vehicle, call);
-
-            Mod.Log.Warn(
-                $"Cruise ship {vehicle.Index} left terminal {call.m_Terminal.Index} before shore "
-                + $"leave ended (frame {frame} of {call.m_ReboardFrame}). Passengers ashore will "
-                + "still depart on schedule.");
-
-            Mod.Log.Warn(
-                $"  state {seen.m_State}, departure frame {seen.m_DepartureFrame} "
-                + $"(hold wanted {call.m_ReboardFrame}), "
-                + $"alongside: {seen.m_Alongside}"
-                + (seen.m_Alongside ? $" at stop {seen.m_Stop.Index}, not terminal {call.m_Terminal.Index}" : ""));
-
-            if (seen.m_HasPathOwner)
-            {
-                Mod.Log.Warn($"  path owner {seen.m_PathState}");
-            }
-
-            if (seen.m_HasLane)
-            {
-                Mod.Log.Warn($"  lane flags {seen.m_LaneFlags}");
-            }
-
-            Mod.Log.Warn($"  target {seen.m_Target.Index}, exists: {seen.m_TargetExists}");
-
-            LogBoardingHolders(vehicle);
-        }
-
-        /// <summary>
-        /// Writes out which vessel each stop on this ship's route currently admits.
-        ///
-        /// BoardingVehicle is the single condition StopBoarding's hold is gated on, and it lives on
-        /// the stop rather than the waypoint — the trap the notes already record. One line per stop
-        /// says whether the ship lost its claim on the quay, and if so who holds it now.
-        /// </summary>
-        private void LogBoardingHolders(Entity vehicle)
-        {
-            if (!EntityManager.HasComponent<CurrentRoute>(vehicle))
-            {
-                return;
-            }
-
-            Entity route = EntityManager.GetComponentData<CurrentRoute>(vehicle).m_Route;
-
-            if (route == Entity.Null
-                || !EntityManager.Exists(route)
-                || !EntityManager.HasBuffer<RouteWaypoint>(route))
-            {
-                return;
-            }
-
-            DynamicBuffer<RouteWaypoint> waypoints =
-                EntityManager.GetBuffer<RouteWaypoint>(route, isReadOnly: true);
-
-            for (int i = 0; i < waypoints.Length; i++)
-            {
-                Entity waypoint = waypoints[i].m_Waypoint;
-
-                if (waypoint == Entity.Null
-                    || !EntityManager.Exists(waypoint)
-                    || !EntityManager.HasComponent<Connected>(waypoint))
-                {
-                    continue;
-                }
-
-                Entity connected = EntityManager.GetComponentData<Connected>(waypoint).m_Connected;
-
-                if (connected == Entity.Null || !EntityManager.Exists(connected))
-                {
-                    continue;
-                }
-
-                Entity holder = EntityManager.HasComponent<BoardingVehicle>(connected)
-                    ? EntityManager.GetComponentData<BoardingVehicle>(connected).m_Vehicle
-                    : Entity.Null;
-
-                // WaitingPassengers is the queue the game keeps at a stop, and it is the number
-                // that settles whether anyone can board at the map edge at all. It lives on the
-                // *waypoint*, and TransportLinePrefab:87-90 only adds it when the line is a
-                // passenger line — so its absence and its being zero mean different things, and
-                // both are reported.
-                string waiting = "no WaitingPassengers component";
-
-                if (EntityManager.HasComponent<WaitingPassengers>(waypoint))
-                {
-                    WaitingPassengers queue =
-                        EntityManager.GetComponentData<WaitingPassengers>(waypoint);
-
-                    waiting = $"{queue.m_Count} waiting, avg wait {queue.m_AverageWaitingTime}";
-                }
-
-                Mod.Log.Warn(
-                    $"  waypoint [{i}] {waypoint.Index} stop {connected.Index}: boarding vehicle {holder.Index}"
-                    + (holder == vehicle ? " (ours)" : holder == Entity.Null ? " (none)" : "")
-                    + $", {waiting}");
-            }
         }
 
         /// <summary>
@@ -3251,7 +2685,7 @@ namespace TourismOverhaul.Systems
         {
             TourismOverhaulSetting settings = Mod.Settings;
 
-            int hours = settings != null ? math.clamp(settings.CruiseShoreLeaveHours, 2, 48) : 8;
+            int hours = settings != null ? math.clamp(settings.CruiseShoreLeaveHours, 2, 48) : 12;
 
             return (uint)((ulong)kFramesPerDay * (ulong)hours / 24UL);
         }

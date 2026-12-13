@@ -45,11 +45,12 @@ namespace TourismOverhaul
         public int TouristsPerThousandCitizens { get; set; } = 60;
 
         /// <summary>
-        /// Attractiveness contributed by each building in an old town zone.
+        /// Attractiveness of each building the player has marked historic.
         ///
         /// The base game gives ordinary zoned buildings no attractiveness at all, so a preserved
         /// old quarter draws nobody unless a landmark happens to sit in it. Small per building on
         /// purpose: one old house should be worth little, a whole quarter a lot. 0 disables it.
+        /// Applied by AttractionCrowdingSystem straight after the game recomputes attractiveness.
         /// </summary>
         [SettingsUISlider(min = 0f, max = 25f, step = 1f, unit = "integer")]
         [SettingsUISection(SectionMain, GroupDemand)]
@@ -58,18 +59,6 @@ namespace TourismOverhaul
         /// <summary>Crowded attractions become less appealing, so visitors spread out.</summary>
         [SettingsUISection(SectionMain, GroupDemand)]
         public bool EnableAttractionCrowding { get; set; } = true;
-
-        /// <summary>
-        /// How tolerant attractions are of crowds, as a multiplier on their footprint-derived
-        /// capacity. Lower spreads visitors around sooner; higher lets favourites stay busy.
-        ///
-        /// Shown rather than hidden because it is the only dial that acts on the *arrival* side.
-        /// Everything the mod does inside a park rearranges the visitors already there; this is
-        /// what decides how many turn up in the first place.
-        /// </summary>
-        [SettingsUISlider(min = 1f, max = 10f, step = 1f, unit = "integer")]
-        [SettingsUISection(SectionMain, GroupDemand)]
-        public int AttractionCrowdTolerance { get; set; } = 2;
 
         /// <summary>Visitors move around inside a park instead of freezing where they arrived.</summary>
         [SettingsUISection(SectionMain, GroupDemand)]
@@ -92,14 +81,6 @@ namespace TourismOverhaul
         /// <summary>Path searches a single update may start, so a packed park cannot flood a frame.</summary>
         [SettingsUIHidden]
         public int MaxParkVisitorMovesPerUpdate { get; set; } = 256;
-
-        /// <summary>
-        /// Visitors a park holds per lot cell before it stops accepting new leisure trips. A 12x12
-        /// park at 1.0 closes at 144 visitors and reopens once it has thinned to three quarters.
-        /// </summary>
-        [SettingsUISlider(min = 0.25f, max = 4f, step = 0.25f, unit = "floatTwoFractions")]
-        [SettingsUISection(SectionMain, GroupDemand)]
-        public float MaxParkVisitorsPerCell { get; set; } = 1f;
 
         /// <summary>
         /// Multiplier on the visitor capacity game 1.7 gives parks, landmarks and other city-owned
@@ -355,14 +336,6 @@ namespace TourismOverhaul
         [SettingsUIHidden]
         public bool FixTouristDemand { get; set; } = true;
 
-        /// <summary>
-        /// How many tourist households may arrive per update. Caps how quickly a shortfall against
-        /// the target is filled.
-        /// </summary>
-        [SettingsUISlider(min = 128f, max = 512f, step = 1f, unit = "integer")]
-        [SettingsUISection(SectionMain, GroupDemand)]
-        public int MaxArrivalsPerUpdate { get; set; } = 256;
-
         /// <summary>Occupancy the city sizes demand against.</summary>
         [SettingsUIHidden]
         public int HotelRoomDemandOccupancy { get; set; } = 80;
@@ -376,9 +349,6 @@ namespace TourismOverhaul
 
         [SettingsUIHidden]
         public int HotelWelcomeBoost { get; set; } = 100;
-
-        [SettingsUIHidden]
-        public int HotelWelcomeArrivalMultiplier { get; set; } = 3;
 
         [SettingsUIHidden]
         public int HotelWelcomeStock { get; set; } = 200;
@@ -464,8 +434,6 @@ namespace TourismOverhaul
         public bool HighlightDisabled() => !HighlightTourists;
 
 
-        public bool WelcomeDisabled() => !FixTouristDemand || !EnableHotelWelcome;
-
         public bool RebookingDisabled() => !RebookDisplacedTourists;
 
         public bool EfficiencyFloorDisabled() => !EnableHotelEfficiencyFloor;
@@ -475,11 +443,11 @@ namespace TourismOverhaul
         public override void SetDefaults()
         {
             // Shown
-            TouristsPerThousandCitizens = 100;
+            TouristsPerThousandCitizens = 60;
             MaximumTourists = 60000;
             PreferLargerTouristGroups = 50;
             LodgingCostPercent = 75;
-            SpendingPerNightPercent = 125;
+            SpendingPerNightPercent = 150;
             WealthVariationPercent = 200;
 
             // 20% of the authored price. Measured burn was ~23x the budgeted allowance, and the
@@ -519,26 +487,22 @@ namespace TourismOverhaul
             ReclaimAbandonedHotelRooms = true;
             PreferAirAndSea = true;
             LoadAwareArrivals = true;
-            ArrivalBacklogSensitivity = 15;
+            ArrivalBacklogSensitivity = 25;
 
             FixTouristDemand = true;
-            MaxArrivalsPerUpdate = 256;
-            TouristShoppingChance = 40;
+            TouristShoppingChance = 25;
             HistoricBuildingAttractiveness = 3;
             EnableAttractionCrowding = true;
-            AttractionCrowdTolerance = 3;
             SpreadParkVisitors = true;
             ParkVisitorMoveChance = 8;
             ParkVisitorSpacingMetres = 4f;
             MaxParkVisitorMovesPerUpdate = 256;
-            MaxParkVisitorsPerCell = 1f;
             VisitorCapacityMultiplier = 10;
             HotelRoomDemandOccupancy = 80;
             ReplaceNativeSpawner = true;
 
             HotelWelcomeDays = 7;
             HotelWelcomeBoost = 100;
-            HotelWelcomeArrivalMultiplier = 3;
             HotelWelcomeStock = 200;
 
             EnableHotelEfficiencyFloor = true;

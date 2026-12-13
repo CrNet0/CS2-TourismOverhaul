@@ -39,10 +39,33 @@ namespace TourismOverhaul.Systems
     public partial class TouristDemandSystem : GameSystemBase, Colossal.Serialization.Entities.IDefaultSerializable
     {
         private EntityQuery m_HouseholdPrefabQuery;
-        private EntityQuery m_OutsideConnectionQuery;
         private EntityQuery m_DemandParameterQuery;
+        private EntityQuery m_AttractivenessParameterQuery;
         private EntityQuery m_TouristHouseholdQuery;
-        private EntityQuery m_CruiseVisitorQuery;
+
+        /// <summary>The outside connections and what each can deliver; shared, see the class.</summary>
+        private ArrivalConnectionCache m_Connections;
+
+        /// <summary>
+        /// The household templates, taken from m_HouseholdPrefabQuery once after a load rather
+        /// than copied out of it on every spawn. Prefabs live for the whole session.
+        /// </summary>
+        private NativeArray<Entity> m_PrefabEntities;
+        private NativeArray<ArchetypeData> m_PrefabArchetypes;
+        private NativeArray<HouseholdData> m_PrefabHouseholds;
+        private bool m_PrefabsCached;
+
+        /// <summary>
+        /// A safety ceiling on parties created in one update, not a pacing control. The pacing is
+        /// deficit / (party size x kFillUpdates), which tops out near 340 parties at the largest
+        /// MaximumTourists the settings allow. This exists only so that a broken figure upstream —
+        /// a census gone wrong, a setting edited by hand — cannot create tens of thousands of
+        /// entities in one frame.
+        ///
+        /// It replaces the MaxArrivalsPerUpdate cap, which was three times a slider whose minimum
+        /// was 128, so never below 384, and therefore never bound.
+        /// </summary>
+        private const int kMaxArrivalsPerUpdate = 1024;
 
         private EntityQuery m_LeakedHouseholdQuery;
         /// <summary>
@@ -50,7 +73,7 @@ namespace TourismOverhaul.Systems
         /// households to create. Measured at roughly 2.3 across a session with the group-size
         /// preference at its default; the exact value only affects how briskly the gap closes.
         /// </summary>
-        private const float kAveragePartySize = 2.3f;
+        internal const float kAveragePartySize = 2.3f;
 
         /// <summary>
         /// Updates over which to close the shortfall. This system runs 1,024 times per in-game
@@ -103,6 +126,7 @@ namespace TourismOverhaul.Systems
         private CitySystem m_CitySystem;
         private SimulationSystem m_SimulationSystem;
         private TimeSystem m_TimeSystem;
+        private ClimateSystem m_ClimateSystem;
         private EndFrameBarrier m_EndFrameBarrier;
         private TouristSpawnSystem m_NativeSpawnSystem;
         private HotelWelcomeSystem m_WelcomeSystem;
@@ -129,9 +153,6 @@ namespace TourismOverhaul.Systems
         /// Zero until the first count.
         /// </summary>
         public float AveragePartySize { get; private set; }
-
-        /// <summary>Cruise passengers ashore right now, in citizens.</summary>
-        public int CruiseVisitors { get; private set; }
 
         /// <summary>
         /// Hotel rooms in the city and how many are taken, from this system's own count (at most
@@ -260,6 +281,8 @@ namespace TourismOverhaul.Systems
             m_CitySystem = World.GetOrCreateSystemManaged<CitySystem>();
             m_SimulationSystem = World.GetOrCreateSystemManaged<SimulationSystem>();
             m_TimeSystem = World.GetOrCreateSystemManaged<TimeSystem>();
+            m_ClimateSystem = World.GetOrCreateSystemManaged<ClimateSystem>();
+            m_Connections = World.GetOrCreateSystemManaged<ArrivalConnectionCache>();
 
             // Households dispatched but not yet counted. They lose ArrivalMode once counted, so
             // this query drains itself.
@@ -295,15 +318,10 @@ namespace TourismOverhaul.Systems
                 ComponentType.ReadOnly<HouseholdData>(),
                 ComponentType.Exclude<DynamicHousehold>());
 
-            m_OutsideConnectionQuery = GetEntityQuery(
-                ComponentType.ReadOnly<Game.Objects.OutsideConnection>(),
-                ComponentType.ReadOnly<PrefabRef>(),
-                ComponentType.Exclude<Game.Objects.ElectricityOutsideConnection>(),
-                ComponentType.Exclude<Game.Objects.WaterPipeOutsideConnection>(),
-                ComponentType.Exclude<Temp>(),
-                ComponentType.Exclude<Deleted>());
-
             m_DemandParameterQuery = GetEntityQuery(ComponentType.ReadOnly<DemandParameterData>());
+
+            // The weather terms TouristSpawnSystem applies to native arrivals.
+            m_AttractivenessParameterQuery = GetEntityQuery(ComponentType.ReadOnly<AttractivenessParameterData>());
 
             // The trailing-month arrival window, saved with this system. The query only finds the
             // entity older saves kept it on, so it can be removed.
@@ -320,21 +338,11 @@ namespace TourismOverhaul.Systems
             // at hotelRooms, so passengers who occupy no room at all would be consuming a target
             // whose whole purpose is to size lodging demand.
             //
-            // They are counted separately as CruiseVisitors, which is what the panel should show
-            // beside this rather than folded into it: one is who is staying, the other is who is
-            // ashore for the day.
+            // Who is ashore for the day is CruiseVoyageSystem's to count, not this system's.
             m_TouristHouseholdQuery = GetEntityQuery(
                 ComponentType.ReadOnly<TouristHousehold>(),
                 ComponentType.ReadOnly<HouseholdCitizen>(),
                 ComponentType.Exclude<Components.CruisePassenger>(),
-                ComponentType.Exclude<MovingAway>(),
-                ComponentType.Exclude<Deleted>(),
-                ComponentType.Exclude<Temp>());
-
-            m_CruiseVisitorQuery = GetEntityQuery(
-                ComponentType.ReadOnly<TouristHousehold>(),
-                ComponentType.ReadOnly<HouseholdCitizen>(),
-                ComponentType.ReadOnly<Components.CruisePassenger>(),
                 ComponentType.Exclude<MovingAway>(),
                 ComponentType.Exclude<Deleted>(),
                 ComponentType.Exclude<Temp>());
@@ -379,6 +387,7 @@ namespace TourismOverhaul.Systems
                 m_Buckets.Dispose();
             }
 
+            DisposePrefabCache();
             base.OnDestroy();
         }
 
@@ -436,9 +445,6 @@ namespace TourismOverhaul.Systems
             // rather than folded into it, so these are genuinely additional visitors rather than
             // the same tourists moving to the new hotel.
             int welcomeBonus = m_WelcomeSystem != null ? m_WelcomeSystem.WelcomeBonus : 0;
-            bool welcoming = welcomeBonus > 0;
-
-            IntrinsicTarget = ComputeIntrinsicTarget(settings, attractiveness, population);
 
             // Demand, then the opening allowance, then the player's ceiling — in that order.
             //
@@ -447,9 +453,15 @@ namespace TourismOverhaul.Systems
             // steady state, and ApplyMaximum is deliberately outside both: MaximumTourists is an
             // upper bound on tourist citizens, so nothing may be added after it.
             TargetTourists = ApplyMaximum(
-                ComputeTarget(settings, attractiveness, population, m_HotelRooms, PeoplePerRoom())
+                ComputeTarget(
+                    settings, attractiveness, population, m_HotelRooms, PeoplePerRoom(),
+                    out int intrinsicTarget)
                 + welcomeBonus,
                 settings);
+
+            IntrinsicTarget = intrinsicTarget;
+
+            ReportCurrentTourists(settings, city);
 
             if (!settings.FixTouristDemand)
             {
@@ -474,19 +486,6 @@ namespace TourismOverhaul.Systems
                 return;
             }
 
-            // Fill gradually: a large shortfall should not arrive in one tick. While a hotel is
-            // opening, lift the ceiling so the boost reads as a surge of visitors rather than a
-            // slow trickle that arrives after the opening period has already lapsed.
-            int cap = math.max(1, settings.MaxArrivalsPerUpdate) * 3;
-
-            if (welcoming)
-            {
-                // Never below the player's own ceiling. This used to be min(64, cap * multiplier),
-                // which quietly *cut* arrivals during an opening once the setting went above 64 —
-                // the opposite of what a welcome boost is for.
-                cap = math.min(1024, cap * math.max(1, settings.HotelWelcomeArrivalMultiplier));
-            }
-
             // Convert the shortfall into a number of travel parties, then spread it over a fill
             // horizon so the city approaches its target instead of overshooting.
             //
@@ -505,10 +504,17 @@ namespace TourismOverhaul.Systems
             // attractiveness, population and hotel rooms — so building rooms while attractiveness is
             // high reopens the gap and arrivals pick up again on their own.
             //
-            // MaxArrivalsPerUpdate is now a ceiling for pacing rather than the thing driving the
-            // rate, which is what it was always meant to be.
-            int parties = (int)math.ceil(deficit / (kAveragePartySize * kFillUpdates));
-            int arrivals = math.clamp(parties, 1, cap);
+            // The pacing is the only limit that binds. The per-update cap this once had never did
+            // (see kMaxArrivalsPerUpdate), so what is left is a safety ceiling.
+            //
+            // Weather scales the rate exactly as it scales the native spawner, whose chance of an
+            // arrival is GetSpawnProbability x GetWeatherEffect (TourismSystem:201,
+            // TouristSpawnSystem:85): between half and one and a half times, from temperature,
+            // rain or snow and storms. Applied to the rate and not the target, as the native
+            // spawner does, so bad weather slows arrivals without lowering the level they settle at.
+            float rate = deficit / (kAveragePartySize * kFillUpdates) * WeatherEffect();
+            int parties = (int)math.ceil(rate);
+            int arrivals = math.clamp(parties, 1, kMaxArrivalsPerUpdate);
 
             SpawnTouristHouseholds(arrivals, settings);
         }
@@ -538,29 +544,56 @@ namespace TourismOverhaul.Systems
         }
 
         /// <summary>
-        /// Target never drops below what the base game would have produced, so this can only add
-        /// tourists, never remove them.
+        /// The weather's effect on arrivals, exactly as the native spawner takes it:
+        /// TourismSystem.GetWeatherEffect with the same climate readings TouristSpawnSystem passes
+        /// (:202-207), a factor between 0.5 and 1.5. One when the parameters are not loaded yet.
         /// </summary>
-        /// <summary>
-        /// Demand from the city alone: population and attractiveness, no rooms, no boosts.
-        /// </summary>
-        private static int ComputeIntrinsicTarget(
-            TourismOverhaulSetting settings, int attractiveness, int population)
+        private float WeatherEffect()
         {
-            int vanillaTarget = TourismSystem.GetTargetTourists(math.max(0, attractiveness));
-
-            if (!settings.FixTouristDemand)
+            if (m_ClimateSystem == null || m_AttractivenessParameterQuery.IsEmptyIgnoreFilter)
             {
-                return vanillaTarget;
+                return 1f;
             }
 
-            float attractivenessFactor = math.clamp(attractiveness / 100f, 0f, 4f);
+            return TourismSystem.GetWeatherEffect(
+                m_AttractivenessParameterQuery.GetSingleton<AttractivenessParameterData>(),
+                m_ClimateSystem.classification,
+                m_ClimateSystem.temperature,
+                m_ClimateSystem.precipitation,
+                m_ClimateSystem.isRaining,
+                m_ClimateSystem.isSnowing);
+        }
 
-            float scaled = population / 1000f
-                           * settings.TouristsPerThousandCitizens
-                           * attractivenessFactor;
+        /// <summary>
+        /// Writes the census head count into the city's Tourism.m_CurrentTourists, which the
+        /// game's hotel trigger reads (CommercialDemandSystem:187).
+        ///
+        /// The native figure is CountHouseholdDataSystem's, which counts a tourist household only
+        /// while it holds a Target (:481), so every visitor between destinations was missing from
+        /// it; and TourismSystem refreshes it only every 32768 frames. This system's census counts
+        /// every staying visitor, every 256 frames.
+        ///
+        /// Tourism.m_AverageTourists used to be overwritten too, with the target. Nothing in game
+        /// 1.7 reads that field — the tourism panel reads the TouristCount statistic — so it is now
+        /// left as TourismSystem computes it.
+        /// </summary>
+        private void ReportCurrentTourists(TourismOverhaulSetting settings, Entity city)
+        {
+            // TargetTourists is zero until this system has a census to work from.
+            if (!settings.FixReporting || TargetTourists <= 0)
+            {
+                return;
+            }
 
-            return ApplyMaximum((int)math.round(math.max(vanillaTarget, scaled)), settings);
+            Tourism tourism = EntityManager.GetComponentData<Tourism>(city);
+
+            if (tourism.m_CurrentTourists == CurrentTourists)
+            {
+                return;
+            }
+
+            tourism.m_CurrentTourists = CurrentTourists;
+            EntityManager.SetComponentData(city, tourism);
         }
 
         /// <summary>
@@ -583,14 +616,23 @@ namespace TourismOverhaul.Systems
                 : target;
         }
 
+        /// <summary>
+        /// The tourist target, and beside it the intrinsic target: demand from the city alone,
+        /// population and attractiveness, with no rooms and no boosts, capped by the player's
+        /// ceiling. The two share their first terms, so they are worked out together.
+        ///
+        /// Neither drops below what the base game would have produced, so this can only add
+        /// tourists, never remove them.
+        /// </summary>
         private static int ComputeTarget(
             TourismOverhaulSetting settings, int attractiveness, int population, int hotelRooms,
-            float peoplePerRoom)
+            float peoplePerRoom, out int intrinsicTarget)
         {
             int vanillaTarget = TourismSystem.GetTargetTourists(math.max(0, attractiveness));
 
             if (!settings.FixTouristDemand)
             {
+                intrinsicTarget = vanillaTarget;
                 return vanillaTarget;
             }
 
@@ -601,6 +643,8 @@ namespace TourismOverhaul.Systems
             float scaled = population / 1000f
                            * settings.TouristsPerThousandCitizens
                            * attractivenessFactor;
+
+            intrinsicTarget = ApplyMaximum((int)math.round(math.max(vanillaTarget, scaled)), settings);
 
             // Rooms built are themselves a draw. A hotel earns per guest but pays a full payroll
             // regardless, so a new hotel opening into a city with no spare demand is insolvent from
@@ -887,6 +931,9 @@ namespace TourismOverhaul.Systems
             m_CensusJob.Complete();
             m_CensusPending = false;
 
+            // Taken again on first use, from whatever prefabs this load has.
+            DisposePrefabCache();
+
             // A new city starts its window from nothing, whatever the map file carried.
             if (purpose == Colossal.Serialization.Entities.Purpose.NewGame)
             {
@@ -1014,7 +1061,6 @@ namespace TourismOverhaul.Systems
             CurrentTourists = m_Census[Census.TouristCitizens];
             int parties = m_Census[Census.TouristParties];
             AveragePartySize = parties > 0 ? (float)CurrentTourists / parties : 0f;
-            CruiseVisitors = m_Census[Census.CruiseCitizens];
 
             // Rooms only drive the target while the setting says they do; at 0 the bed ceiling is
             // off as well, as it always has been.
@@ -1038,14 +1084,13 @@ namespace TourismOverhaul.Systems
         {
             public const int TouristCitizens = 0;
             public const int TouristParties = 1;
-            public const int CruiseCitizens = 2;
-            public const int HotelRooms = 3;
+            public const int HotelRooms = 2;
 
             /// <summary>Four slots, road / rail / air / sea, in RecordArrival's order.</summary>
-            public const int Arrivals = 4;
-            public const int LeakedRemoved = 8;
-            public const int HotelRoomsOccupied = 9;
-            public const int Length = 10;
+            public const int Arrivals = 3;
+            public const int LeakedRemoved = 7;
+            public const int HotelRoomsOccupied = 8;
+            public const int Length = 9;
         }
 
         /// <summary>
@@ -1068,17 +1113,7 @@ namespace TourismOverhaul.Systems
             {
                 m_CitizenType = citizenType,
                 m_Census = m_Census,
-                m_CitizenSlot = Census.TouristCitizens,
-                m_PartySlot = Census.TouristParties,
             }.Schedule(m_TouristHouseholdQuery, Dependency);
-
-            job = new CitizenCountJob
-            {
-                m_CitizenType = citizenType,
-                m_Census = m_Census,
-                m_CitizenSlot = Census.CruiseCitizens,
-                m_PartySlot = -1,
-            }.Schedule(m_CruiseVisitorQuery, job);
 
             job = new RoomCountJob
             {
@@ -1120,16 +1155,12 @@ namespace TourismOverhaul.Systems
             Dependency = job;
         }
 
-        /// <summary>Citizens across the query's households, and how many households hold any.</summary>
+        /// <summary>Tourist citizens staying in the city, and how many households hold any.</summary>
         [BurstCompile]
         private struct CitizenCountJob : IJobChunk
         {
             [ReadOnly] public BufferTypeHandle<HouseholdCitizen> m_CitizenType;
             public NativeArray<int> m_Census;
-            public int m_CitizenSlot;
-
-            /// <summary>Where to count occupied households, or -1 not to.</summary>
-            public int m_PartySlot;
 
             public void Execute(
                 in ArchetypeChunk chunk, int unfilteredChunkIndex, bool useEnabledMask, in v128 chunkEnabledMask)
@@ -1139,11 +1170,11 @@ namespace TourismOverhaul.Systems
                 for (int j = 0; j < chunk.Count; j++)
                 {
                     int count = citizens[j].Length;
-                    m_Census[m_CitizenSlot] += count;
+                    m_Census[Census.TouristCitizens] += count;
 
-                    if (m_PartySlot >= 0 && count > 0)
+                    if (count > 0)
                     {
-                        m_Census[m_PartySlot]++;
+                        m_Census[Census.TouristParties]++;
                     }
                 }
             }
@@ -1367,52 +1398,87 @@ namespace TourismOverhaul.Systems
                 return 0;
             }
 
-            NativeArray<Entity> prefabEntities = m_HouseholdPrefabQuery.ToEntityArray(Allocator.Temp);
-            NativeArray<ArchetypeData> archetypes =
-                m_HouseholdPrefabQuery.ToComponentDataArray<ArchetypeData>(Allocator.Temp);
-            NativeArray<HouseholdData> householdDatas =
-                m_HouseholdPrefabQuery.ToComponentDataArray<HouseholdData>(Allocator.Temp);
-
-            try
+            if (!TryGetPrefabs(
+                    out NativeArray<Entity> prefabEntities,
+                    out NativeArray<ArchetypeData> archetypes,
+                    out NativeArray<HouseholdData> householdDatas))
             {
-                if (prefabEntities.Length == 0)
-                {
-                    return 0;
-                }
-
-                Random random = new Random(
-                    math.max(1u, m_SimulationSystem.frameIndex * 2654435761u + 1013904223u));
-
-                int parties = 0;
-
-                // One party per person is the worst case, so this can never spin: every iteration
-                // adds at least one expected occupant unless the template produces nobody, and the
-                // bound catches that too.
-                while (expectedPeople < people && parties < people)
-                {
-                    int index = SelectHouseholdPrefab(householdDatas, ref random, settings);
-
-                    Entity household = CreateTouristHousehold(
-                        commandBuffer, archetypes[index].m_Archetype, prefabEntities[index],
-                        location, arrivalMode);
-
-                    created.Add(household);
-                    parties++;
-
-                    // A template that expects nobody would otherwise never close the gap. Count it
-                    // as one so the loop advances and the shortfall shows up in the reported total
-                    // rather than as a hang.
-                    expectedPeople += math.max(1, ExpectedOccupants(householdDatas[index]));
-                }
-
-                return parties;
+                return 0;
             }
-            finally
+
+            Random random = new Random(
+                math.max(1u, m_SimulationSystem.frameIndex * 2654435761u + 1013904223u));
+
+            int parties = 0;
+
+            // One party per person is the worst case, so this can never spin: every iteration
+            // adds at least one expected occupant unless the template produces nobody, and the
+            // bound catches that too.
+            while (expectedPeople < people && parties < people)
             {
-                householdDatas.Dispose();
-                archetypes.Dispose();
-                prefabEntities.Dispose();
+                int index = SelectHouseholdPrefab(householdDatas, ref random, settings);
+
+                Entity household = CreateTouristHousehold(
+                    commandBuffer, archetypes[index].m_Archetype, prefabEntities[index],
+                    location, arrivalMode);
+
+                created.Add(household);
+                parties++;
+
+                // A template that expects nobody would otherwise never close the gap. Count it
+                // as one so the loop advances and the shortfall shows up in the reported total
+                // rather than as a hang.
+                expectedPeople += math.max(1, ExpectedOccupants(householdDatas[index]));
             }
+
+            return parties;
+        }
+
+        /// <summary>
+        /// The household templates, copied out of m_HouseholdPrefabQuery the first time they are
+        /// needed after a load and kept. They used to be copied on every spawn and every cruise
+        /// landing. False while the prefabs are not loaded, in which case nothing is kept and the
+        /// next call tries again.
+        /// </summary>
+        private bool TryGetPrefabs(
+            out NativeArray<Entity> prefabEntities,
+            out NativeArray<ArchetypeData> archetypes,
+            out NativeArray<HouseholdData> householdDatas)
+        {
+            if (!m_PrefabsCached)
+            {
+                DisposePrefabCache();
+
+                m_PrefabEntities = m_HouseholdPrefabQuery.ToEntityArray(Allocator.Persistent);
+                m_PrefabArchetypes = m_HouseholdPrefabQuery.ToComponentDataArray<ArchetypeData>(Allocator.Persistent);
+                m_PrefabHouseholds = m_HouseholdPrefabQuery.ToComponentDataArray<HouseholdData>(Allocator.Persistent);
+                m_PrefabsCached = m_PrefabEntities.Length > 0;
+            }
+
+            prefabEntities = m_PrefabEntities;
+            archetypes = m_PrefabArchetypes;
+            householdDatas = m_PrefabHouseholds;
+            return m_PrefabsCached;
+        }
+
+        private void DisposePrefabCache()
+        {
+            if (m_PrefabEntities.IsCreated)
+            {
+                m_PrefabEntities.Dispose();
+            }
+
+            if (m_PrefabArchetypes.IsCreated)
+            {
+                m_PrefabArchetypes.Dispose();
+            }
+
+            if (m_PrefabHouseholds.IsCreated)
+            {
+                m_PrefabHouseholds.Dispose();
+            }
+
+            m_PrefabsCached = false;
         }
 
         /// <summary>
@@ -1421,25 +1487,22 @@ namespace TourismOverhaul.Systems
         /// </summary>
         private void SpawnTouristHouseholds(int count, TourismOverhaulSetting settings)
         {
-            // Chunk and lookup data read on the main thread is not waited for automatically, and
-            // the game's jobs and this mod's own (rebooking, room reclaim, the cruise sweep) write
-            // these, so wait for exactly those writers before reading.
-            EntityManager.CompleteDependencyBeforeRO<OutsideConnectionData>();
-            EntityManager.CompleteDependencyBeforeRO<PrefabRef>();
+            if (!TryGetPrefabs(
+                    out NativeArray<Entity> prefabEntities,
+                    out NativeArray<ArchetypeData> archetypes,
+                    out NativeArray<HouseholdData> householdDatas))
+            {
+                return;
+            }
 
-            NativeArray<Entity> prefabEntities = m_HouseholdPrefabQuery.ToEntityArray(Allocator.Temp);
-            NativeArray<ArchetypeData> archetypes =
-                m_HouseholdPrefabQuery.ToComponentDataArray<ArchetypeData>(Allocator.Temp);
-            NativeArray<HouseholdData> householdDatas =
-                m_HouseholdPrefabQuery.ToComponentDataArray<HouseholdData>(Allocator.Temp);
-            NativeArray<Entity> connectionArray = m_OutsideConnectionQuery.ToEntityArray(Allocator.Temp);
+            NativeArray<ArrivalConnectionCache.Entry> connectionArray = m_Connections.GetEntries();
             NativeList<Entity> connections = new NativeList<Entity>(connectionArray.Length, Allocator.Temp);
             NativeList<OutsideConnectionTransferType> usableTypes =
                 new NativeList<OutsideConnectionTransferType>(connectionArray.Length, Allocator.Temp);
 
             try
             {
-                if (prefabEntities.Length == 0 || connectionArray.Length == 0)
+                if (connectionArray.Length == 0)
                 {
                     return;
                 }
@@ -1454,22 +1517,19 @@ namespace TourismOverhaul.Systems
                 // flies there — and a visitor set down at an unserved one can never get into the
                 // city. TouristRoutingSystem already leaves those types out of the split; this
                 // keeps a served connection of a type from sharing its rolls with unserved ones.
-                CruiseVoyageSystem cruise = World.GetExistingSystemManaged<CruiseVoyageSystem>();
-
                 for (int i = 0; i < connectionArray.Length; i++)
                 {
-                    if (cruise != null && cruise.ServesCruiseLine(connectionArray[i]))
+                    ArrivalConnectionCache.Entry entry = connectionArray[i];
+
+                    if (entry.m_ServesCruiseLine)
                     {
                         continue;
                     }
 
-                    OutsideConnectionTransferType usable =
-                        ArrivalConnections.UsableTypes(EntityManager, connectionArray[i]);
-
-                    if (usable != OutsideConnectionTransferType.None)
+                    if (entry.m_Usable != OutsideConnectionTransferType.None)
                     {
-                        connections.Add(connectionArray[i]);
-                        usableTypes.Add(usable);
+                        connections.Add(entry.m_Connection);
+                        usableTypes.Add(entry.m_Usable);
                     }
                 }
 
@@ -1528,10 +1588,6 @@ namespace TourismOverhaul.Systems
             {
                 usableTypes.Dispose();
                 connections.Dispose();
-                connectionArray.Dispose();
-                householdDatas.Dispose();
-                archetypes.Dispose();
-                prefabEntities.Dispose();
             }
         }
     }

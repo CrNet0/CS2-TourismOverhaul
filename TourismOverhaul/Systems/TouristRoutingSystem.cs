@@ -46,7 +46,7 @@ namespace TourismOverhaul.Systems
         /// <summary>Log at most when a component moves by at least this much, to avoid spam.</summary>
         private const float kLogThreshold = 0.05f;
 
-        private EntityQuery m_OutsideConnectionQuery;
+        private ArrivalConnectionCache m_Connections;
         private EntityQuery m_DemandParameterQuery;
         private EntityQuery m_ArrivingTouristQuery;
 
@@ -71,15 +71,9 @@ namespace TourismOverhaul.Systems
         {
             base.OnCreate();
 
-            // Mirrors TouristSpawnSystem.m_OutsideConnectionQuery so we see exactly the set of
-            // connections the spawner will search.
-            m_OutsideConnectionQuery = GetEntityQuery(
-                ComponentType.ReadOnly<Game.Objects.OutsideConnection>(),
-                ComponentType.ReadOnly<PrefabRef>(),
-                ComponentType.Exclude<Game.Objects.ElectricityOutsideConnection>(),
-                ComponentType.Exclude<Game.Objects.WaterPipeOutsideConnection>(),
-                ComponentType.Exclude<Temp>(),
-                ComponentType.Exclude<Deleted>());
+            // The connections the spawner will search, and what each can deliver. Shared with the
+            // spawner and the target search; see ArrivalConnectionCache.
+            m_Connections = World.GetOrCreateSystemManaged<ArrivalConnectionCache>();
 
             m_DemandParameterQuery = GetEntityQuery(ComponentType.ReadWrite<DemandParameterData>());
 
@@ -204,45 +198,38 @@ namespace TourismOverhaul.Systems
             connectionCounts = int4.zero;
             OutsideConnectionTransferType declaredAll = OutsideConnectionTransferType.None;
 
-            NativeArray<Entity> connections = m_OutsideConnectionQuery.ToEntityArray(Allocator.Temp);
+            NativeArray<ArrivalConnectionCache.Entry> connections = m_Connections.GetEntries();
             connectionTypes = new NativeParallelHashMap<Entity, OutsideConnectionTransferType>(
                 math.max(1, connections.Length), Allocator.Temp);
 
-            // The spawner never uses a cruise line's connection, so it must not count as a way in
-            // either — otherwise its share is rolled and then has nowhere to land. A city whose only
-            // sea connection is the cruise line's gets its ship share spread over the other modes.
-            CruiseVoyageSystem cruise = World.GetExistingSystemManaged<CruiseVoyageSystem>();
-
-            try
+            for (int i = 0; i < connections.Length; i++)
             {
-                for (int i = 0; i < connections.Length; i++)
+                ArrivalConnectionCache.Entry connection = connections[i];
+
+                // The spawner never uses a cruise line's connection, so it must not count as a way
+                // in either — otherwise its share is rolled and then has nowhere to land. A city
+                // whose only sea connection is the cruise line's gets its ship share spread over
+                // the other modes.
+                if (connection.m_ServesCruiseLine)
                 {
-                    if (cruise != null && cruise.ServesCruiseLine(connections[i]))
-                    {
-                        continue;
-                    }
-
-                    // What the connection can actually deliver, not what its prefab declares: an
-                    // air or sea marker with no passenger line to it lets nobody in, and counting
-                    // it gave arrivals a share they could never use. See ArrivalConnections.
-                    OutsideConnectionTransferType type = ArrivalConnections.UsableTypes(
-                        EntityManager, connections[i], out OutsideConnectionTransferType declared);
-
-                    declaredAll |= declared;
-
-                    if (type == OutsideConnectionTransferType.None)
-                    {
-                        continue;
-                    }
-
-                    available |= type;
-                    connectionTypes.TryAdd(connections[i], type);
-                    connectionCounts += ToMask(type);
+                    continue;
                 }
-            }
-            finally
-            {
-                connections.Dispose();
+
+                // What the connection can actually deliver, not what its prefab declares: an air
+                // or sea marker with no passenger line to it lets nobody in, and counting it gave
+                // arrivals a share they could never use. See ArrivalConnections.
+                OutsideConnectionTransferType type = connection.m_Usable;
+
+                declaredAll |= connection.m_Declared;
+
+                if (type == OutsideConnectionTransferType.None)
+                {
+                    continue;
+                }
+
+                available |= type;
+                connectionTypes.TryAdd(connection.m_Connection, type);
+                connectionCounts += ToMask(type);
             }
 
             // Once per change rather than every update: the set moves only when the player draws or
@@ -275,6 +262,10 @@ namespace TourismOverhaul.Systems
             int4 connectionCounts)
         {
             int4 waiting = int4.zero;
+
+            // Read on the main thread, so wait for the jobs writing it, and only those. Without
+            // this the chunk walk below raced whatever job was writing CurrentBuilding.
+            EntityManager.CompleteDependencyBeforeRO<CurrentBuilding>();
 
             ComponentTypeHandle<CurrentBuilding> currentBuildingHandle =
                 GetComponentTypeHandle<CurrentBuilding>(isReadOnly: true);
@@ -312,12 +303,6 @@ namespace TourismOverhaul.Systems
                 (type & OutsideConnectionTransferType.Train) != 0 ? 1 : 0,
                 (type & OutsideConnectionTransferType.Air) != 0 ? 1 : 0,
                 (type & OutsideConnectionTransferType.Ship) != 0 ? 1 : 0);
-        }
-
-        /// <summary>Availability-only split, kept for the standalone check.</summary>
-        internal static float4 BuildSplit(OutsideConnectionTransferType available, bool preferAirAndSea)
-        {
-            return BuildSplit(kVanillaSplit, available, preferAirAndSea, float4.zero, 25);
         }
 
         /// <summary>

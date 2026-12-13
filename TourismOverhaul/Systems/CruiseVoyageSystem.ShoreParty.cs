@@ -14,6 +14,138 @@ namespace TourismOverhaul.Systems
     public partial class CruiseVoyageSystem
     {
         /// <summary>
+        /// How a stop relates to the building it belongs to, through its owner chain. Static and
+        /// Burst-safe, so the jobs and the main thread share one copy: there were five.
+        ///
+        /// A waypoint connects to a stop that is a sub-object one or more levels below its building
+        /// (WaypointConnectionSystem:1193), so every question about where a stop is has to walk the
+        /// Owner chain, as GetTransportStationFromStop does (TransportWatercraftAISystem:865-888).
+        /// The walk is bounded at <see cref="kMaxOwnerHops"/> so a malformed chain cannot spin.
+        /// </summary>
+        private static class StopTopology
+        {
+            public const int kMaxOwnerHops = 8;
+
+            /// <summary>The entity's owner, if it has one that exists.</summary>
+            private static bool TryOwner(
+                Entity entity,
+                ref ComponentLookup<Owner> owners,
+                ref EntityStorageInfoLookup entities,
+                out Entity owner)
+            {
+                owner = Entity.Null;
+
+                if (!owners.HasComponent(entity))
+                {
+                    return false;
+                }
+
+                owner = owners[entity].m_Owner;
+                return owner != Entity.Null && entities.Exists(owner);
+            }
+
+            /// <summary>The entity in a stop's owner chain that carries OutsideConnection, or Entity.Null.</summary>
+            public static Entity OutsideConnectionOf(
+                Entity stop,
+                ref ComponentLookup<Owner> owners,
+                ref ComponentLookup<Game.Objects.OutsideConnection> outsideConnections,
+                ref EntityStorageInfoLookup entities)
+            {
+                Entity walk = stop;
+
+                for (int hop = 0; hop < kMaxOwnerHops; hop++)
+                {
+                    if (outsideConnections.HasComponent(walk))
+                    {
+                        return walk;
+                    }
+
+                    if (!TryOwner(walk, ref owners, ref entities, out Entity owner))
+                    {
+                        return Entity.Null;
+                    }
+
+                    walk = owner;
+                }
+
+                return Entity.Null;
+            }
+
+            /// <summary>Whether a stop, or anything that owns it, is an outside connection.</summary>
+            public static bool IsOutsideConnection(
+                Entity stop,
+                ref ComponentLookup<Owner> owners,
+                ref ComponentLookup<Game.Objects.OutsideConnection> outsideConnections,
+                ref EntityStorageInfoLookup entities)
+            {
+                return stop != Entity.Null
+                       && entities.Exists(stop)
+                       && OutsideConnectionOf(stop, ref owners, ref outsideConnections, ref entities) != Entity.Null;
+            }
+
+            /// <summary>
+            /// The building a stop belongs to: up the owner chain to the first outside connection, or
+            /// to the top. A stop that is itself an outside connection is its own building.
+            /// </summary>
+            public static Entity BuildingOf(
+                Entity stop,
+                ref ComponentLookup<Owner> owners,
+                ref ComponentLookup<Game.Objects.OutsideConnection> outsideConnections,
+                ref EntityStorageInfoLookup entities)
+            {
+                Entity walk = stop;
+
+                for (int hop = 0; hop < kMaxOwnerHops; hop++)
+                {
+                    if (outsideConnections.HasComponent(walk)
+                        || !TryOwner(walk, ref owners, ref entities, out Entity owner))
+                    {
+                        break;
+                    }
+
+                    walk = owner;
+                }
+
+                return walk;
+            }
+
+            /// <summary>
+            /// The building a vessel is alongside, from the stop that admits it, and whether that
+            /// building is the map edge. Unlike <see cref="BuildingOf"/> this always leaves the stop
+            /// for its owner first, so a stop that is itself an outside connection still resolves to
+            /// what owns it; the walk then ends at the first outside connection, or at the top.
+            /// </summary>
+            public static Entity ResolveStopBuilding(
+                Entity stop,
+                ref ComponentLookup<Owner> owners,
+                ref ComponentLookup<Game.Objects.OutsideConnection> outsideConnections,
+                ref EntityStorageInfoLookup entities,
+                out bool isOutsideConnection)
+            {
+                Entity building = stop;
+                isOutsideConnection = outsideConnections.HasComponent(stop);
+
+                for (int hop = 0; hop < kMaxOwnerHops; hop++)
+                {
+                    if (!TryOwner(building, ref owners, ref entities, out Entity owner))
+                    {
+                        break;
+                    }
+
+                    building = owner;
+
+                    if (outsideConnections.HasComponent(owner))
+                    {
+                        isOutsideConnection = true;
+                        break;
+                    }
+                }
+
+                return building;
+            }
+        }
+
+        /// <summary>
         /// Everything the shore-party code reads, as lookups, plus the helpers the vessel code shares
         /// with it. One implementation for both: the sweep job carries a copy, and the main thread
         /// builds one through <see cref="ShoreAccess"/> after waiting for the types it reads.
@@ -48,6 +180,10 @@ namespace TourismOverhaul.Systems
 
             /// <summary>Rooms written on a stand-in provider: the configured ship capacity.</summary>
             public int m_TerminalRooms;
+
+            /// <summary>The cruise line's route this update and its map-edge connection; see SeawardConnectionOf.</summary>
+            public Entity m_LineRoute;
+            public Entity m_LineSeaward;
 
             /// <summary>Event + ResetTrip, the archetype the game's own systems use to re-target a body.</summary>
             public EntityArchetype m_ResetTripArchetype;
@@ -204,39 +340,14 @@ namespace TourismOverhaul.Systems
                 }
             }
 
-            /// <summary>The entity in a stop's owner chain that carries OutsideConnection.</summary>
-            public Entity OutsideConnectionOf(Entity stop)
-            {
-                Entity walk = stop;
-
-                for (int hop = 0; hop < 8; hop++)
-                {
-                    if (m_OutsideConnections.HasComponent(walk))
-                    {
-                        return walk;
-                    }
-
-                    if (!m_Owners.HasComponent(walk))
-                    {
-                        return Entity.Null;
-                    }
-
-                    Entity owner = m_Owners[walk].m_Owner;
-
-                    if (owner == Entity.Null || !m_Entities.Exists(owner))
-                    {
-                        return Entity.Null;
-                    }
-
-                    walk = owner;
-                }
-
-                return Entity.Null;
-            }
-
             /// <summary>
             /// The ship's map-edge connection, from its route: the first waypoint whose stop sits in
-            /// an outside connection. The connection-finding half of TryGetOutsideConnection.
+            /// an outside connection.
+            ///
+            /// A ship on the cruise line gets the figure the main thread found once this update
+            /// (<see cref="m_LineSeaward"/>), the same walk over the same route; this was otherwise
+            /// derived up to three times per party per sweep. Any other ship, or one that is gone,
+            /// is walked as before.
             /// </summary>
             public Entity SeawardConnectionOf(Entity ship)
             {
@@ -246,6 +357,11 @@ namespace TourismOverhaul.Systems
                 }
 
                 Entity route = m_CurrentRoutes[ship].m_Route;
+
+                if (route != Entity.Null && route == m_LineRoute)
+                {
+                    return m_LineSeaward;
+                }
 
                 if (route == Entity.Null || !m_Entities.Exists(route) || !m_RouteWaypoints.HasBuffer(route))
                 {
@@ -270,7 +386,8 @@ namespace TourismOverhaul.Systems
                         continue;
                     }
 
-                    Entity connection = OutsideConnectionOf(stop);
+                    Entity connection = StopTopology.OutsideConnectionOf(
+                        stop, ref m_Owners, ref m_OutsideConnections, ref m_Entities);
 
                     if (connection != Entity.Null)
                     {
@@ -315,6 +432,12 @@ namespace TourismOverhaul.Systems
             Redirected,
             Rehomed,
             RehomedAtTerminal,
+
+            /// <summary>Parties counted ashore, for the timing report.</summary>
+            PartiesAshore,
+
+            /// <summary>Parties released because their ship no longer exists.</summary>
+            Orphaned,
             Frame,
             Ran,
             Count
@@ -333,29 +456,72 @@ namespace TourismOverhaul.Systems
         /// from the results on the next update.
         ///
         /// Chunks are walked in query order on one thread, the order the main-thread loop used.
+        ///
+        /// It runs over every tagged household (m_CruiseTaggedQuery), which is wider than the
+        /// parties ashore: the release of parties whose ship has gone (<see cref="ReleaseIfOrphaned"/>)
+        /// has to reach a household that has lost TouristHousehold as well. Everything else here is
+        /// about a visitor, and is done only for chunks that still have TouristHousehold, which is
+        /// exactly the set m_AshoreQuery selects.
+        ///
+        /// It also counts who is still ashore, per ship (<see cref="m_Ashore"/>), as it goes: the
+        /// figure the vessel decisions and the panel read. That was a main-thread walk of its own.
         /// </summary>
         [BurstCompile]
         private struct ShorePartyJob : IJobChunk
         {
             [ReadOnly] public EntityTypeHandle m_EntityType;
             public ComponentTypeHandle<Components.CruisePassenger> m_PassengerType;
+            [ReadOnly] public ComponentTypeHandle<TouristHousehold> m_TouristType;
             public ShorePartyAccess m_Access;
             public EntityCommandBuffer m_CommandBuffer;
+
+            /// <summary>
+            /// The orphaned parties' own buffer, created after the party sweep's and before the
+            /// terminals', so their commands play back where the main-thread pass used to put them.
+            /// </summary>
+            public EntityCommandBuffer m_OrphanCommands;
+
             public NativeArray<int> m_Results;
             public NativeParallelHashMap<Entity, LastPlace> m_LastPlaces;
+
+            /// <summary>People still ashore per ship, and parties with nobody in them; see m_AshoreByShip.</summary>
+            public NativeParallelHashMap<Entity, AshoreCount> m_Ashore;
+
             public uint m_Frame;
             public uint m_LastCall;
             public uint m_UpdateInterval;
+
+            /// <summary>
+            /// Whether to work out where each recalled party has got to. That is only ever logged, so
+            /// it is done only with diagnostic logging on.
+            /// </summary>
+            public bool m_ClassifyRecalled;
 
             public void Execute(in ArchetypeChunk chunk, int unfilteredChunkIndex, bool useEnabledMask, in v128 chunkEnabledMask)
             {
                 NativeArray<Entity> entities = chunk.GetNativeArray(m_EntityType);
                 NativeArray<Components.CruisePassenger> passengers = chunk.GetNativeArray(ref m_PassengerType);
+                bool visitors = chunk.Has(ref m_TouristType);
 
                 for (int i = 0; i < entities.Length; i++)
                 {
                     Entity household = entities[i];
                     Components.CruisePassenger passenger = passengers[i];
+
+                    bool orphaned = ReleaseIfOrphaned(household, passenger);
+
+                    // Everything else is about a visitor.
+                    if (!visitors)
+                    {
+                        continue;
+                    }
+
+                    // Counted as the main-thread head count did: everyone tagged with a ship who is
+                    // not on the way home. A party released above is not, because it is not ashore
+                    // for anyone to wait for once its release plays back; the rest of the sweep still
+                    // sees it, as it did when the release was a pass of its own ahead of this one.
+                    // Parties this sweep sends aboard, away or out of the city are uncounted below.
+                    bool counted = !orphaned && CountAshore(household, passenger);
 
                     // Still at sea, inbound: no port has been chosen yet, so there is no deadline to
                     // be past. The terminal is the sentinel, not the frame — m_ReboardFrame is zero
@@ -381,6 +547,10 @@ namespace TourismOverhaul.Systems
                     // too late. Using the party's figure for both wrote parties off early.
                     uint sailingFrame = SailingFrameFor(passenger.m_Ship, passenger.m_ReboardFrame);
 
+                    // The ship's map-edge connection, once per party: it is the same answer at every
+                    // point below.
+                    Entity seaward = m_Access.SeawardConnectionOf(passenger.m_Ship);
+
                     // Aboard: a citizen's body carries CurrentVehicle naming this ship, which is what
                     // "boarded" means to the game and what PassengerSystem rebuilds the manifest from.
                     if (passenger.m_Recalled != 0 && PartyIsAboard(household, passenger.m_Ship))
@@ -388,6 +558,7 @@ namespace TourismOverhaul.Systems
                         // m_Terminal stays set: it holds the lodging anchor for the crossing.
                         passenger.m_Homeward = 1;
                         passengers[i] = passenger;
+                        UncountAshore(household, passenger, counted);
                         Count(SweepResult.Boarded);
                         continue;
                     }
@@ -397,49 +568,18 @@ namespace TourismOverhaul.Systems
                         // Already at the sea connection by some other way — an ordinary ferry to the
                         // same connection is far cheaper to the pathfinder than the cruise pier. The
                         // recall's trip is complete and the party will never board, so it leaves.
-                        Entity seawardNow = m_Access.SeawardConnectionOf(passenger.m_Ship);
-
-                        if (seawardNow != Entity.Null && PartyIsAt(household, seawardNow))
+                        if (seaward != Entity.Null && PartyIsAt(household, seaward))
                         {
-                            ReleaseParty(household, passenger, seawardNow);
+                            ReleaseParty(household, passenger, seaward);
+                            UncountAshore(household, passenger, counted);
                             Count(SweepResult.LeftOtherWay);
                             continue;
                         }
 
-                        // Called back, not aboard: say where they actually are.
-                        ClassifyRecalledParty(household, out bool hasBody, out bool hasTrip);
-
-                        if (hasBody)
+                        // Called back, not aboard: say where they actually are. Only logged.
+                        if (m_ClassifyRecalled)
                         {
-                            Count(SweepResult.Walking);
-
-                            switch (WhereIsParty(household, m_Access.SeawardConnectionOf(passenger.m_Ship), passenger.m_Ship))
-                            {
-                                case 1: Count(SweepResult.WalkingToShip); break;
-                                case 2: Count(SweepResult.RidingOther); break;
-                                default: Count(SweepResult.WalkingElsewhere); break;
-                            }
-                        }
-                        else if (hasTrip)
-                        {
-                            Count(SweepResult.Queued);
-
-                            if (PartyAwaitsPath(household))
-                            {
-                                Count(SweepResult.AwaitingPath);
-                            }
-                            else if (PartyIsBusyIndoors(household, out bool nowhere))
-                            {
-                                Count(SweepResult.BusyIndoors);
-                            }
-                            else if (nowhere)
-                            {
-                                Count(SweepResult.NowhereAtAll);
-                            }
-                        }
-                        else
-                        {
-                            Count(SweepResult.Idle);
+                            ClassifyWhereRecalled(household, seaward, passenger.m_Ship);
                         }
                     }
 
@@ -451,6 +591,7 @@ namespace TourismOverhaul.Systems
                         {
                             passenger.m_Homeward = 1;
                             passengers[i] = passenger;
+                            UncountAshore(household, passenger, counted);
                             Count(SweepResult.Boarded);
                             continue;
                         }
@@ -458,10 +599,11 @@ namespace TourismOverhaul.Systems
                         m_CommandBuffer.RemoveComponent<Components.CruisePassenger>(household);
                         m_CommandBuffer.AddComponent(household, new Game.Agents.MovingAway
                         {
-                            m_Target = m_Access.SeawardConnectionOf(passenger.m_Ship),
+                            m_Target = seaward,
                             m_Reason = Game.Agents.MoveAwayReason.None
                         });
 
+                        UncountAshore(household, passenger, counted);
                         Count(SweepResult.Stranded);
                         continue;
                     }
@@ -479,7 +621,6 @@ namespace TourismOverhaul.Systems
 
                     // To the ship's own map-edge connection, not the quay — see RecallToHarbour. The
                     // terminal is the fallback if the connection cannot be resolved.
-                    Entity seaward = m_Access.SeawardConnectionOf(passenger.m_Ship);
                     RecallToHarbour(household, seaward != Entity.Null ? seaward : passenger.m_Terminal, reassert, passenger.m_Terminal);
 
                     if (passenger.m_Recalled == 0)
@@ -492,6 +633,155 @@ namespace TourismOverhaul.Systems
 
                 m_Results[(int)SweepResult.Frame] = (int)m_Frame;
                 m_Results[(int)SweepResult.Ran] = 1;
+            }
+
+            /// <summary>
+            /// Releases a party whose ship has gone, so none is left tagged for ever.
+            ///
+            /// The tag is what holds a party out of the hotel system and counts it against a vessel,
+            /// and every path that ends a visit needs that vessel: the recall targets the ship's
+            /// connection, and the write-off reads the ship's departure frame. So a party whose ship
+            /// the player has deleted is not merely stale — it is stuck, permanently ashore,
+            /// permanently swept, and permanently holding a reference this mod then writes into every
+            /// save.
+            ///
+            /// Returning them to ordinary visitors is the honest recovery: the tag comes off, the
+            /// harbour anchor comes off with it, and TouristTargetSearchSystem gives them a hotel to
+            /// look for on its next pass, the same as any other arrival. They came ashore, their ship
+            /// left without them, and now they need a room.
+            ///
+            /// A party still at sea is not orphaned and must not be caught here. Its ship is real and
+            /// its terminal is deliberately null until the vessel docks — the sentinel the sweep reads
+            /// for exactly that — so the ship, not the terminal, is what this tests.
+            /// </summary>
+            private bool ReleaseIfOrphaned(Entity household, Components.CruisePassenger passenger)
+            {
+                Entity ship = passenger.m_Ship;
+
+                if (ship != Entity.Null && m_Access.m_Entities.Exists(ship) && !m_Access.m_Deleted.HasComponent(ship))
+                {
+                    return false;
+                }
+
+                m_OrphanCommands.RemoveComponent<Components.CruisePassenger>(household);
+
+                // Their anchor was the terminal, and it is no longer theirs to hold. Cleared so
+                // TouristHouseholdBehaviorSystem marks them LodgingSeeker and they look for a room
+                // like any other visitor, rather than keeping a hotel that is a harbour.
+                if (m_Access.m_TouristHouseholds.HasComponent(household))
+                {
+                    TouristHousehold tourist = m_Access.m_TouristHouseholds[household];
+
+                    if (tourist.m_Hotel == passenger.m_Terminal)
+                    {
+                        tourist.m_Hotel = Entity.Null;
+                        m_OrphanCommands.SetComponent(household, tourist);
+                    }
+                }
+
+                Count(SweepResult.Orphaned);
+                return true;
+            }
+
+            /// <summary>
+            /// Adds a party to its ship's head count, unless it has no ship or is on its way home.
+            /// Returns whether it was counted.
+            /// </summary>
+            private bool CountAshore(Entity household, Components.CruisePassenger passenger)
+            {
+                // Ashore means still out in the city. A homeward party has reached the quay and been
+                // sent on to the ship, so counting it makes the figure a tally of everyone the call
+                // has ever landed rather than of who is still to come back — it would then only fall
+                // when the vessel reached the map edge, long after the interesting part.
+                //
+                // They keep the tag because it is what holds their lodging anchor while they board,
+                // which is precisely why the count has to exclude them explicitly.
+                if (passenger.m_Ship == Entity.Null || passenger.m_Homeward != 0)
+                {
+                    return false;
+                }
+
+                m_Ashore.TryGetValue(passenger.m_Ship, out AshoreCount count);
+
+                int occupants = Occupants(household);
+
+                if (occupants == 0)
+                {
+                    count.m_EmptyParties++;
+                }
+                else
+                {
+                    count.m_People += occupants;
+                }
+
+                m_Ashore[passenger.m_Ship] = count;
+                Count(SweepResult.PartiesAshore);
+                return true;
+            }
+
+            /// <summary>Takes back <see cref="CountAshore"/> for a party this sweep has just sent aboard or away.</summary>
+            private void UncountAshore(Entity household, Components.CruisePassenger passenger, bool counted)
+            {
+                if (!counted || !m_Ashore.TryGetValue(passenger.m_Ship, out AshoreCount count))
+                {
+                    return;
+                }
+
+                int occupants = Occupants(household);
+
+                if (occupants == 0)
+                {
+                    count.m_EmptyParties--;
+                }
+                else
+                {
+                    count.m_People -= occupants;
+                }
+
+                m_Ashore[passenger.m_Ship] = count;
+                m_Results[(int)SweepResult.PartiesAshore]--;
+            }
+
+            private int Occupants(Entity household) =>
+                m_Access.m_HouseholdCitizens.HasBuffer(household) ? m_Access.m_HouseholdCitizens[household].Length : 0;
+
+            /// <summary>Counts where one recalled party, not yet aboard, has got to. Diagnostic only.</summary>
+            private void ClassifyWhereRecalled(Entity household, Entity seaward, Entity ship)
+            {
+                ClassifyRecalledParty(household, out bool hasBody, out bool hasTrip);
+
+                if (hasBody)
+                {
+                    Count(SweepResult.Walking);
+
+                    switch (WhereIsParty(household, seaward, ship))
+                    {
+                        case 1: Count(SweepResult.WalkingToShip); break;
+                        case 2: Count(SweepResult.RidingOther); break;
+                        default: Count(SweepResult.WalkingElsewhere); break;
+                    }
+                }
+                else if (hasTrip)
+                {
+                    Count(SweepResult.Queued);
+
+                    if (PartyAwaitsPath(household))
+                    {
+                        Count(SweepResult.AwaitingPath);
+                    }
+                    else if (PartyIsBusyIndoors(household, out bool nowhere))
+                    {
+                        Count(SweepResult.BusyIndoors);
+                    }
+                    else if (nowhere)
+                    {
+                        Count(SweepResult.NowhereAtAll);
+                    }
+                }
+                else
+                {
+                    Count(SweepResult.Idle);
+                }
             }
 
             private void Count(SweepResult result) => m_Results[(int)result]++;

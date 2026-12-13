@@ -7,6 +7,66 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [2.3.0] — 2026-12-13
+
+A review of the whole mod against game 1.7's own systems: fixes, less duplicated work, and less
+main-thread time.
+
+### Fixed
+
+- The historic building bonus now sticks. The game recomputes every building's attractiveness
+  every 256 frames, which wiped the bonus almost straight away; it is now applied after that pass.
+  Buildings with attractiveness of their own never lose it.
+- Visitors are no longer listed at their own hotel or temporary shelter, and a sightseer still
+  walking is only listed once they have actually arrived.
+- Tourists whose hotel or destination was found by the mod's own search now drop the finished
+  path request and get the same attraction meeting the game's search would give them.
+- Turning down the tourist car chance no longer takes a car away from a household whose car is
+  still out driving; that household is retried once the car has parked.
+- Loading a different city no longer carries cruise timings and ship references over from the
+  previous one.
+- Hotels the game condemned for a zone mismatch are only un-condemned when their zone actually
+  fits again; a hotel the player rezoned under stays condemned.
+- A household waiting for its hotel search to answer is no longer also rebooked, which could book
+  it two rooms.
+- Parks that lost their leisure tag in an old save get it back on load.
+- The spending ledger no longer grows without limit over a long session.
+- Reset to defaults now gives the same values as a fresh install (four hidden and shown settings
+  disagreed).
+- The cruise shore-leave fallback matches the 12-hour setting default.
+
+### Changed
+
+- Arrivals now follow the weather, as the game's own spawner does: up to half again as many in
+  fine weather, half as many in bad.
+- Attraction crowding uses the game's own visitor count, capacity and occupancy curve instead of a
+  separate head count. Landmarks without a visitor list still use the lot-size estimate.
+- The tourism panel's own park limit is gone: a park is full when the game says it is.
+- The over-built shop recovery no longer starts on its own. A recovery already in a save finishes.
+
+### Removed
+
+- Settings: **Park visitor limit**, **How busy a place gets before it puts people off**,
+  **Arrivals per update** (it never limited anything, since a single update can never ask for
+  that many) and the hidden welcome arrival multiplier.
+
+### Performance
+
+- The tourism panel and cruise departure panel refreshed every frame, because UI-phase systems
+  ignore update intervals. They now refresh every 512 and 64 frames.
+- Connection tables for arrivals are built once and shared by the spawner, the route split and the
+  target search, instead of three times.
+- Moved to Burst jobs: tourist shopping, tourist cars, stranded visitors, the tourist marker,
+  attraction crowding, the historic bonus, the hotel efficiency floor and the length of stay.
+- Length of stay and the efficiency floor now handle one-sixteenth of households or hotels per
+  pass, in step with the game's own update slots, instead of all of them.
+- The cruise system no longer stops all jobs every 16 frames to count passengers ashore, and its
+  diagnostic reports only run with diagnostic logging on.
+- The hotel room reclaim no longer repeats a walk over every hotel's guest list that the game
+  already does.
+- Park visitor spreading wakes every 512 frames instead of every 16 to count passes, and no longer
+  marks every park chunk as changed.
+
 ## [2.2.1] — 2026-12-13
 
 ### Fixed

@@ -258,7 +258,7 @@ Source, full technical writeup and issue tracker: https://github.com/Meapy/CS2-T
   <Tag Value="Code Mod" />
 
   <ForumLink Value="https://forum.paradoxplaza.com/forum/threads/mod-tourism-overhaul-fix-tourism.1937099/" />
-  <ModVersion Value="2.2.1" />
+  <ModVersion Value="2.3.0" />
   <GameVersion Value="1.7.*" />
 
   <!--
@@ -266,10 +266,27 @@ Source, full technical writeup and issue tracker: https://github.com/Meapy/CS2-T
     accumulating history here republishes every past release with every upload. The full record
     belongs in CHANGELOG.md.
   -->
-  <ChangeLog>2.2.1
-Fixed parks, landmarks and attractions showing 0 visitors while full of people. Game 1.7 never counts tourists on a sightseeing trip, and it drops a visitor from the count for good after a quick trip to a nearby shop, which the mod's park visitor spreading made common. Both are now counted, and leave the count as usual when they go. The visitor count, the "Too crowded" icon and how full the game thinks a place is now match what you see.
+  <ChangeLog>2.3.0
+A full review of the mod against game 1.7's own systems: bug fixes, less duplicated work and much less main-thread time.
 
-Fixed amusement park rides standing empty while visitors sat on benches. The mod's park visitor spreading kept moving people who were queuing for a ride, so they lost their place in the queue. Visitors queuing for or heading to a ride are now left alone.
+Fixed
+- The historic building bonus now sticks. The game resets attractiveness every few seconds, which wiped it almost at once.
+- Visitors are no longer counted at their own hotel or shelter, and sightseers only once they have arrived.
+- Tourists placed by the mod's own search now get an attraction to visit, as the game's search gives them.
+- Lowering the tourist car chance no longer takes away a car that is still out driving.
+- Loading another city no longer carries cruise timings over from the previous one.
+- A condemned hotel is only un-condemned when its zone really fits again.
+- A household waiting on its hotel search can no longer be booked two rooms.
+- Reset to defaults now matches a fresh install.
+
+Changed
+- Arrivals follow the weather, like the game's own spawner.
+- Attraction crowding uses the game's own visitor count and capacity; the mod's separate park limit is gone.
+- The over-built shop recovery no longer starts on its own.
+
+Removed settings: Park visitor limit, "How busy a place gets before it puts people off" and Arrivals per update (it never limited anything).
+
+Performance: the tourism panel no longer rebuilds every frame, eight systems now run as Burst jobs, the cruise system no longer stalls all jobs every 16 frames, and arrival connections are built once instead of three times.
   </ChangeLog>
 
   <ExternalLink Type="github" Url="https://github.com/Meapy/CS2-TourismOverhaul" />

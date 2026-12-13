@@ -3,6 +3,22 @@
 Findings and decisions that are expensive to rediscover. Everything here was established by reading
 the decompiled game or by measurement in a live city; nothing is assumed.
 
+## UI-phase systems ignore `GetUpdateInterval`
+
+`UIUpdateSystem` calls `UpdateSystem.Update(SystemUpdatePhase.UIUpdate)`, and that path has no
+interval check, so a UI system returning 512 from `GetUpdateInterval` still runs every frame. The
+tourism panel did a full rebuild 60 times a second for this reason. Native UI systems throttle
+themselves with `UIUpdateState.Create(World, frames)` and `m_UpdateState.Advance()`; the mod's UI
+systems now do the same.
+
+## Anything written to `AttractivenessProvider` is gone within 256 frames
+
+`AttractionSystem` rewrites `m_Attractiveness` on every building with an `UpdateFrame` every 256
+frames, from the prefab and its modifiers. A value written once — the historic bonus was — lasts
+until the next pass and then reads 0. Anything the mod wants there has to be reapplied after that
+system each time, which is why the historic bonus now rides in `AttractionCrowdingSystem`'s apply
+job, ordered `UpdateAfter<AttractionSystem>`.
+
 ## 1.7's visitor list has one way in and many ways out
 
 The visitor figure, "Too crowded" icon, visit occupancy and leisure-search capacity penalty all read

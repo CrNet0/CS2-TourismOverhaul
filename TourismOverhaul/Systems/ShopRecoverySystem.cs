@@ -34,7 +34,7 @@ namespace TourismOverhaul.Systems
     ///
     /// THE RECOVERY
     ///
-    /// For <see cref="kRampFrames"/> after such a city loads, an ordinary shop's unsold stock is
+    /// For <see cref="kRampFrames"/> after a recovery starts, an ordinary shop's unsold stock is
     /// capped at a ceiling that rises from <see cref="kStartCeiling"/> of its capacity to all of
     /// it. Stock above the ceiling is discarded, which is what the game already does at the
     /// maximum; this only lowers that line for a while. At half, the price sits near its neutral
@@ -52,7 +52,20 @@ namespace TourismOverhaul.Systems
     /// refill the larger capacity within days anyway.
     ///
     /// Ordinary shops only. Hotels have their capacity from HotelCapacitySystem, and leisure venues
-    /// from LeisurePricingSystem. A city that loads healthy is left alone.
+    /// from LeisurePricingSystem.
+    ///
+    /// NO LONGER STARTED
+    ///
+    /// Up to 2.2.1 a recovery started on any load where at least 10% of ordinary shops stood above
+    /// the game's 90% line. That was the mark of a city built on 2.0.1 or earlier, but nothing in
+    /// it is specific to that: on game 1.7 a perfectly ordinary city can load that way, and would
+    /// then have its shops capped for ten days for no reason. A city first loaded since 2.0.1 now
+    /// recovers through the game's own, slower correction instead; that is the price of never
+    /// capping a healthy city.
+    ///
+    /// What stays is the part a save depends on. ShopRecoveryData remains registered and
+    /// deserializable, so a save holding one still loads, and a recovery already in progress in it
+    /// runs to the end of its ten days; one marked finished stays finished. Nothing creates a new one.
     /// </summary>
     public partial class ShopRecoverySystem : GameSystemBase
     {
@@ -61,15 +74,6 @@ namespace TourismOverhaul.Systems
 
         /// <summary>Where the ceiling starts, as a share of capacity. Above the game's 45%.</summary>
         private const float kStartCeiling = 0.5f;
-
-        /// <summary>
-        /// Share of ordinary shops at or above the game's 90% flag on load that marks a city as
-        /// over-built. Measured: a healthy 1,069-shop city loaded with 1% of them there, one grown
-        /// on the inflated capacity with 20%, and the city that reported it with most. Ten per cent
-        /// is ten times the healthy figure and still catches the milder case — and a recovery
-        /// started where it was not needed costs ten days of capped unsold stock, nothing more.
-        /// </summary>
-        private const float kOverbuiltShare = 0.10f;
 
         private EntityQuery m_RecoveryQuery;
         private EntityQuery m_ShopQuery;
@@ -132,7 +136,8 @@ namespace TourismOverhaul.Systems
 
         /// <summary>
         /// Whether a company is an ordinary shop — not a hotel, not a leisure venue — by its prefab.
-        /// Shared with LeisurePricingSystem's load check, so both count the same companies.
+        /// Shared with LeisurePricingSystem's load-time stock report, so both count the same
+        /// companies.
         /// </summary>
         internal static bool IsOrdinaryShop(EntityManager entityManager, Entity prefab)
         {
@@ -141,38 +146,6 @@ namespace TourismOverhaul.Systems
                    && !(entityManager.HasComponent<IndustrialProcessData>(prefab)
                         && (entityManager.GetComponentData<IndustrialProcessData>(prefab).m_Output.m_Resource
                             & Resource.Lodging) != Resource.NoResource);
-        }
-
-        /// <summary>
-        /// Called from LeisurePricingSystem's load check, which sees every shop's stock before it
-        /// trims anything: starts the recovery if this city loads over-built and has not had one.
-        /// </summary>
-        internal void ConsiderStart(int fullShops, int shops)
-        {
-            if (!m_RecoveryQuery.IsEmptyIgnoreFilter || shops == 0)
-            {
-                return;
-            }
-
-            float share = fullShops / (float)shops;
-
-            if (share < kOverbuiltShare)
-            {
-                return;
-            }
-
-            Entity recovery = EntityManager.CreateEntity(ComponentType.ReadWrite<Components.ShopRecoveryData>());
-            EntityManager.SetComponentData(recovery, new Components.ShopRecoveryData
-            {
-                m_StartFrame = m_SimulationSystem.frameIndex
-            });
-
-            Mod.Log.Info(
-                $"Shop recovery started: {fullShops} of {shops} ordinary shops loaded at or above the "
-                + "game's 90% \"not enough customers\" line, the mark of a city built while versions up to "
-                + "2.0.1 inflated shop capacity. For ten in-game days their unsold stock is capped, rising "
-                + $"from {kStartCeiling:P0} of capacity to all of it, so prices stay near normal while the "
-                + "excess shops close.");
         }
 
         protected override void OnUpdate()

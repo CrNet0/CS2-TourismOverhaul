@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using Game;
 using Game.Citizens;
 using Game.Common;
@@ -18,31 +17,26 @@ using Random = Unity.Mathematics.Random;
 namespace TourismOverhaul.Systems
 {
     /// <summary>
-    /// Counts visitors at each park, marks parks over their limit, and spreads the visitors inside
-    /// across its lawns.
-    ///
-    /// LEISURE TRIPS: NATIVE SINCE GAME 1.7
-    ///
-    /// Before 1.7, CitizenPathfindSetup.SetupLeisureTargetJob offered every park at cost 0 however
-    /// packed it was, and this system closed full parks by removing their LeisureProvider tag. 1.7
-    /// gives every park a visitor capacity (VisitLocationData) and a LocationVisitor buffer, and the
-    /// leisure search now adds a capacity penalty and rejects a park past its hard cap
-    /// (LeisurePathfindParametersData.m_CapacityHardCapMultiplier). It also reads the tag for the
-    /// new leisure-district statistics and the park's own info-panel sections, so removing it would
-    /// now hide a full park from those. The tag is therefore never touched any more; ReopenAll only
-    /// puts back a tag a pre-1.7 build may have left missing.
-    ///
-    /// ATTRACTIONS: STILL OURS
-    ///
-    /// Tourists also reach parks through LeisureType.Attractions, scored by attractiveness over
-    /// every building with an AttractivenessProvider (CitizenPathfindSetup.SetupAttractionJob). That
-    /// search still has no capacity term in 1.7, so AttractionCrowdingSystem damps it, using the
-    /// on-site counts this system publishes and IsClosed (over the limit, clearing below 75% of it).
+    /// Spreads the visitors inside a park across its lawns, instead of leaving them frozen on the
+    /// first spot they reached.
     ///
     /// Inside a park, a visitor on an over-full lawn re-rolls its spot (PathFlags.Obsolete, as
     /// ReachTarget:2241-2242 does — FindNewPath keeps the same target building), and settled
     /// visitors occasionally drift, because the native re-roll trigger works out at over ten
     /// minutes of real time and CannotIgnore can pin a visitor for its whole stay.
+    ///
+    /// CROWDS ARE NOT COUNTED HERE ANY MORE
+    ///
+    /// Up to 2.2.1 this system also counted the visitors standing at each park, marked parks over a
+    /// lot-area limit as closed, and published both for AttractionCrowdingSystem. Game 1.7 gives
+    /// every park a visitor capacity and a LocationVisitor buffer, and since 2.2.1
+    /// VisitorRegistrationSystem lists sightseers on it, so the game's own count is the real one.
+    /// AttractionCrowdingSystem now reads that (LeisureUtils.TryGetProviderVisitors), and the
+    /// creature walk here runs only while SpreadParkVisitors is on.
+    ///
+    /// Before 1.7 this system closed full parks by removing their LeisureProvider tag. A city saved
+    /// mid-gate by such a build could keep a park without it, so every load puts the tag back on
+    /// any park whose prefab says it should carry one (RestoreLeisureTags).
     ///
     /// WHO COUNTS
     ///
@@ -56,9 +50,6 @@ namespace TourismOverhaul.Systems
     {
         private const int kMinimumSpotCapacity = 6;
         private const int kMaximumSpotCapacity = 400;
-
-        /// <summary>A gated park reopens below this fraction of its limit, so it does not flicker.</summary>
-        private const float kReopenFraction = 0.75f;
 
         /// <summary>Mid-journey, aboard something, or stepping off it. Not to be disturbed.</summary>
         private const ResidentFlags kBusy =
@@ -104,49 +95,29 @@ namespace TourismOverhaul.Systems
         private ComponentLookup<Curve> m_CurveData;
         private BufferLookup<Game.Buildings.RideVisitors> m_RideVisitors;
         private ComponentLookup<Game.Buildings.PropertyRenter> m_PropertyRenters;
+        private ComponentLookup<Game.Creatures.Resident> m_ResidentData;
+        private ComponentLookup<PathOwner> m_PathOwnerData;
 
         /// <summary>Written by the jobs, read one update later so nothing ever waits on them.</summary>
         private NativeArray<int> m_Counters;
-        private NativeHashMap<Entity, int> m_ParkOccupancy;
-
-        /// <summary>Parks currently over their visitor limit. Read by AttractionCrowdingSystem.</summary>
-        private readonly HashSet<Entity> m_Gated = new HashSet<Entity>();
 
         private int m_UpdatesSinceLog;
-        private int m_BusiestPark;
 
         /// <summary>Citizens on a leisure trip, and citizens who searched for one and found nothing.</summary>
         private EntityQuery m_LeisureQuery;
         private EntityQuery m_CooldownQuery;
         private Game.Simulation.SimulationSystem m_Simulation;
 
+        /// <summary>Parks whose LeisureProvider tag is missing. Checked once per load.</summary>
+        private EntityQuery m_UntaggedParkQuery;
+
         /// <summary>False while the feature is off or the query is empty, so silence is unambiguous.</summary>
         private bool m_Ran;
 
-        /// <summary>
-        /// Visitors standing at each destination building, from the last full pass, copied off the
-        /// job's container so another system can read it on the main thread without a sync point.
-        /// </summary>
-        private readonly Dictionary<Entity, int> m_OnSite = new Dictionary<Entity, int>();
+        /// <summary>512 frames: 512 passes an in-game day.</summary>
+        public override int GetUpdateInterval(SystemUpdatePhase phase) => 512;
 
-        private int m_Pass;
-
-        /// <summary>
-        /// The system wakes every 16 frames but does its real work only every 32nd wake: 512 frames,
-        /// 512 times an in-game day.
-        /// </summary>
-        private const int kPassesPerRun = 32;
-
-        public override int GetUpdateInterval(SystemUpdatePhase phase) => 16;
-
-        /// <summary>Visitors standing at a building on the last full pass. Main thread only.</summary>
-        internal bool TryGetVisitorsOnSite(Entity building, out int visitors) =>
-            m_OnSite.TryGetValue(building, out visitors);
-
-        /// <summary>Whether this park is currently over its visitor limit.</summary>
-        internal bool IsClosed(Entity park) => m_Gated.Contains(park);
-
-        /// <summary>The last count and apply jobs, which fill m_Counters and m_ParkOccupancy.</summary>
+        /// <summary>The last count and apply jobs, which fill m_Counters.</summary>
         private JobHandle m_LastJob;
 
         protected override void OnCreate()
@@ -156,8 +127,9 @@ namespace TourismOverhaul.Systems
             m_CurveData = GetComponentLookup<Curve>(isReadOnly: true);
             m_RideVisitors = GetBufferLookup<Game.Buildings.RideVisitors>(isReadOnly: true);
             m_PropertyRenters = GetComponentLookup<Game.Buildings.PropertyRenter>(isReadOnly: true);
+            m_ResidentData = GetComponentLookup<Game.Creatures.Resident>();
+            m_PathOwnerData = GetComponentLookup<PathOwner>();
             m_Counters = new NativeArray<int>(Counter.Length, Allocator.Persistent);
-            m_ParkOccupancy = new NativeHashMap<Entity, int>(256, Allocator.Persistent);
 
             m_LeisureQuery = GetEntityQuery(
                 ComponentType.ReadOnly<Leisure>(),
@@ -169,10 +141,19 @@ namespace TourismOverhaul.Systems
                 ComponentType.Exclude<Temp>());
             m_Simulation = World.GetOrCreateSystemManaged<Game.Simulation.SimulationSystem>();
 
+            m_UntaggedParkQuery = GetEntityQuery(
+                ComponentType.ReadOnly<Game.Buildings.Park>(),
+                ComponentType.ReadOnly<PrefabRef>(),
+                ComponentType.Exclude<Game.Buildings.LeisureProvider>(),
+                ComponentType.Exclude<Deleted>(),
+                ComponentType.Exclude<Temp>());
+
             // Only the two dependable components. GroupMember is deliberately not excluded, unlike
-            // ResidentAISystem:4536, because followers are part of the crowd.
+            // ResidentAISystem:4536, because followers are part of the crowd. Read-only: the walk
+            // reads every resident creature, and a read-write query would mark every one of their
+            // chunks changed. The few that are moved are written through lookups.
             m_Query = GetEntityQuery(
-                ComponentType.ReadWrite<Game.Creatures.Resident>(),
+                ComponentType.ReadOnly<Game.Creatures.Resident>(),
                 ComponentType.ReadOnly<HumanCurrentLane>(),
                 ComponentType.Exclude<Stumbling>(),
                 ComponentType.Exclude<Game.Objects.Unspawned>(),
@@ -183,17 +164,11 @@ namespace TourismOverhaul.Systems
         protected override void OnDestroy()
         {
             // The native containers are in a job's hands; freeing them under it would crash.
-            CompleteDependency();
-            ReopenAll();
+            m_LastJob.Complete();
 
             if (m_Counters.IsCreated)
             {
                 m_Counters.Dispose();
-            }
-
-            if (m_ParkOccupancy.IsCreated)
-            {
-                m_ParkOccupancy.Dispose();
             }
 
             base.OnDestroy();
@@ -203,63 +178,83 @@ namespace TourismOverhaul.Systems
         {
             base.OnGameLoadingComplete(purpose, mode);
 
-            // A new world: last session's entities mean nothing. The occupancy map must go too —
-            // its keys name entities in the old world, and Gate reads them on the next update.
-            CompleteDependency();
-            m_Gated.Clear();
-            m_ParkOccupancy.Clear();
-            m_OnSite.Clear();
+            if (mode == GameMode.Game)
+            {
+                RestoreLeisureTags();
+            }
+        }
+
+        /// <summary>
+        /// Puts the LeisureProvider tag back on every park whose prefab gives it one (a
+        /// LeisureProviderData with efficiency, as LeisureProvider.GetArchetypeComponents requires)
+        /// but which has lost it. Builds before 1.7 removed the tag to close a full park and put it
+        /// back on reopening; a city saved while a park was closed kept it off for good. Game 1.7
+        /// reads the tag for leisure-district statistics and the park's info-panel sections as well
+        /// as the leisure search. Once per load, over a query that is empty in a healthy city.
+        /// </summary>
+        private void RestoreLeisureTags()
+        {
+            if (m_UntaggedParkQuery.IsEmptyIgnoreFilter)
+            {
+                return;
+            }
+
+            int restored = 0;
+            NativeArray<Entity> parks = m_UntaggedParkQuery.ToEntityArray(Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < parks.Length; i++)
+                {
+                    Entity prefab = EntityManager.GetComponentData<PrefabRef>(parks[i]).m_Prefab;
+
+                    if (EntityManager.HasComponent<LeisureProviderData>(prefab)
+                        && EntityManager.GetComponentData<LeisureProviderData>(prefab).m_Efficiency > 0)
+                    {
+                        EntityManager.AddComponent<Game.Buildings.LeisureProvider>(parks[i]);
+                        restored++;
+                    }
+                }
+            }
+            finally
+            {
+                parks.Dispose();
+            }
+
+            if (restored > 0)
+            {
+                Mod.Log.Info($"Park spread: restored the LeisureProvider tag on {restored} park(s) "
+                    + "closed by a build before game 1.7.");
+            }
         }
 
         protected override void OnUpdate()
         {
             TourismOverhaulSetting settings = Mod.Settings;
-            bool spread = settings != null && settings.SpreadParkVisitors;
-            float perCell = settings != null ? math.max(0.1f, settings.MaxParkVisitorsPerCell) : 1f;
-
-            if (++m_Pass < kPassesPerRun)
-            {
-                return;
-            }
-
-            m_Pass = 0;
 
             Report();
-            Snapshot();
 
-            // The counts are also what AttractionCrowdingSystem damps attractions by, so they are
-            // taken whenever either feature is on; marking full parks and moving visitors need this one.
-            m_Ran = settings != null && (spread || settings.EnableAttractionCrowding)
-                && !m_Query.IsEmptyIgnoreFilter;
-
-            if (!m_Ran || !spread)
-            {
-                ReopenAll();
-            }
+            m_Ran = settings != null && settings.SpreadParkVisitors && !m_Query.IsEmptyIgnoreFilter;
 
             if (!m_Ran)
             {
                 return;
             }
 
-            if (spread)
-            {
-                Gate(perCell);
-            }
-
             m_CurveData.Update(this);
             m_RideVisitors.Update(this);
             m_PropertyRenters.Update(this);
-            m_ParkOccupancy.Clear();
+            m_ResidentData.Update(this);
+            m_PathOwnerData.Update(this);
 
             // Keyed by spot, not visitor, so a few hundred entries covers a city. It grows if not.
             NativeHashMap<Entity, int> occupancy = new NativeHashMap<Entity, int>(1024, Allocator.TempJob);
 
             Handles handles = new Handles
             {
-                m_Resident = GetComponentTypeHandle<Game.Creatures.Resident>(),
+                m_Entity = GetEntityTypeHandle(),
+                m_Resident = GetComponentTypeHandle<Game.Creatures.Resident>(isReadOnly: true),
                 m_Lane = GetComponentTypeHandle<HumanCurrentLane>(isReadOnly: true),
-                m_Path = GetComponentTypeHandle<PathOwner>(),
+                m_Path = GetComponentTypeHandle<PathOwner>(isReadOnly: true),
                 m_Target = GetComponentTypeHandle<Target>(isReadOnly: true),
                 m_Divert = GetComponentTypeHandle<Divert>(isReadOnly: true),
                 m_Group = GetComponentTypeHandle<GroupMember>(isReadOnly: true)
@@ -274,17 +269,9 @@ namespace TourismOverhaul.Systems
                 {
                     m_Handles = handles,
                     m_Entities = entities,
-                    m_Occupancy = occupancy,
-                    m_ParkOccupancy = m_ParkOccupancy
+                    m_Occupancy = occupancy
                 },
                 m_Query, Dependency);
-
-            if (!spread)
-            {
-                Dependency = occupancy.Dispose(counted);
-                m_LastJob = Dependency;
-                return;
-            }
 
             JobHandle applied = JobChunkExtensions.Schedule(
                 new ApplyJob
@@ -294,6 +281,8 @@ namespace TourismOverhaul.Systems
                     m_CurveData = m_CurveData,
                     m_RideVisitors = m_RideVisitors,
                     m_PropertyRenters = m_PropertyRenters,
+                    m_ResidentData = m_ResidentData,
+                    m_PathOwnerData = m_PathOwnerData,
                     m_Occupancy = occupancy,
                     m_Counters = m_Counters,
                     m_DriftChance = math.clamp(settings.ParkVisitorMoveChance, 0, 100),
@@ -306,108 +295,6 @@ namespace TourismOverhaul.Systems
 
             Dependency = occupancy.Dispose(applied);
             m_LastJob = Dependency;
-        }
-
-        /// <summary>
-        /// Marks parks over their limit as full, and clears ones that have thinned, from last
-        /// update's counts. Since game 1.7 this no longer touches the park: the native leisure
-        /// search applies its own capacity penalty and hard cap, so the mark only steers the
-        /// attractions route (AttractionCrowdingSystem), which still has no capacity term.
-        /// Parks number in the hundreds, so a main-thread pass every 512 frames is cheap.
-        /// </summary>
-        private void Gate(float perCell)
-        {
-            m_BusiestPark = 0;
-
-            NativeArray<Entity> parks = m_ParkOccupancy.GetKeyArray(Allocator.Temp);
-
-            for (int i = 0; i < parks.Length; i++)
-            {
-                Entity park = parks[i];
-                int visitors = m_ParkOccupancy[park];
-                m_BusiestPark = math.max(m_BusiestPark, visitors);
-
-                // Cheap filters first, and existence before any component read: a key can name a
-                // park bulldozed since last update, or a destination that is not a park at all.
-                if (!m_Gated.Contains(park) && EntityManager.Exists(park)
-                    && EntityManager.HasComponent<Game.Buildings.Park>(park)
-                    && visitors > Limit(park, perCell))
-                {
-                    m_Gated.Add(park);
-                }
-            }
-
-            parks.Dispose();
-
-            m_Gated.RemoveWhere(park =>
-            {
-                if (!EntityManager.Exists(park))
-                {
-                    return true;
-                }
-
-                m_ParkOccupancy.TryGetValue(park, out int visitors);
-
-                return visitors < Limit(park, perCell) * kReopenFraction;
-            });
-        }
-
-        /// <summary>Publishes the last full pass's counts. Called after Report has completed the job.</summary>
-        private void Snapshot()
-        {
-            m_OnSite.Clear();
-
-            NativeArray<Entity> keys = m_ParkOccupancy.GetKeyArray(Allocator.Temp);
-
-            for (int i = 0; i < keys.Length; i++)
-            {
-                m_OnSite[keys[i]] = m_ParkOccupancy[keys[i]];
-            }
-
-            keys.Dispose();
-        }
-
-        /// <summary>A park's visitor limit, from its lot area — the same idiom AttractionCrowdingSystem uses.</summary>
-        private int Limit(Entity park, float perCell)
-        {
-            int2 lot = new int2(4, 4);
-
-            if (EntityManager.HasComponent<PrefabRef>(park))
-            {
-                Entity prefab = EntityManager.GetComponentData<PrefabRef>(park).m_Prefab;
-
-                if (EntityManager.HasComponent<BuildingData>(prefab))
-                {
-                    lot = EntityManager.GetComponentData<BuildingData>(prefab).m_LotSize;
-                }
-            }
-
-            return math.max(kMinimumSpotCapacity, (int)(lot.x * lot.y * perCell));
-        }
-
-        /// <summary>
-        /// Clears every full mark. Also puts back any LeisureProvider tag still missing from a park
-        /// this system marked, in case a city was saved by a pre-1.7 build mid-gate and the tag
-        /// never came back. Safe to call at any time.
-        /// </summary>
-        private void ReopenAll()
-        {
-            foreach (Entity park in m_Gated)
-            {
-                RestoreLeisureTag(park);
-            }
-
-            m_Gated.Clear();
-        }
-
-        private void RestoreLeisureTag(Entity park)
-        {
-            if (EntityManager.Exists(park)
-                && EntityManager.HasComponent<Game.Buildings.Park>(park)
-                && !EntityManager.HasComponent<Game.Buildings.LeisureProvider>(park))
-            {
-                EntityManager.AddComponent<Game.Buildings.LeisureProvider>(park);
-            }
         }
 
         /// <summary>
@@ -426,11 +313,7 @@ namespace TourismOverhaul.Systems
             {
                 m_UpdatesSinceLog = 0;
                 Mod.Log.Info(Summary());
-
-                if (m_Ran)
-                {
-                    Mod.Log.Info(LeisureCensus());
-                }
+                Mod.Log.Info(LeisureCensus());
             }
 
             for (int i = 0; i < m_Counters.Length; i++)
@@ -444,7 +327,7 @@ namespace TourismOverhaul.Systems
         /// and how many searches came back empty. This is what shows whether a full park's
         /// visitors went to another park, chose other leisure, or stayed home: a search that finds
         /// no open destination drops the trip and stamps LeisureSeekerCooldown.m_EndFrame
-        /// (LeisureSystem, game 1.7).
+        /// (LeisureSystem, game 1.7). It does not depend on the spread, so it is logged either way.
         ///
         /// Diagnostic only, and only 32 times a day, so a main-thread pass is proportionate.
         /// </summary>
@@ -459,7 +342,6 @@ namespace TourismOverhaul.Systems
             int[] byType = new int[(int)Game.Agents.LeisureType.Count];
             int searching = 0;
             int elsewhere = 0;
-            int toClosedPark = 0;
 
             for (int i = 0; i < trips.Length; i++)
             {
@@ -479,8 +361,6 @@ namespace TourismOverhaul.Systems
                     // Travel and meetings target something that is not a leisure building.
                     elsewhere++;
                 }
-
-                toClosedPark += m_Gated.Contains(target) ? 1 : 0;
             }
 
             trips.Dispose();
@@ -497,7 +377,6 @@ namespace TourismOverhaul.Systems
             }
 
             line.Append($" non-leisure destination {elsewhere}, still searching {searching};"
-                + $" {toClosedPark} bound for a park over its limit;"
                 + $" {ActiveCooldowns()} citizens found nowhere open in the last"
                 + $" {Game.Simulation.CitizenBehaviorSystem.kLeisureSeekerCooldownFrames} frames.");
 
@@ -532,10 +411,10 @@ namespace TourismOverhaul.Systems
 
         private string Summary()
         {
-            if (!m_Ran || !Mod.Settings.SpreadParkVisitors)
+            if (!m_Ran)
             {
                 return !Mod.Settings.SpreadParkVisitors
-                    ? "Park spread: switched off" + (m_Ran ? " (still counting visitors for attraction crowding)." : ".")
+                    ? "Park spread: switched off."
                     : "Park spread: idle, no resident creatures matched the query.";
             }
 
@@ -551,22 +430,27 @@ namespace TourismOverhaul.Systems
                 + $"ride {m_Counters[Counter.RejectedRide]}; "
                 + $"{m_Counters[Counter.OnFullSpots]} on full spots, "
                 + $"{m_Counters[Counter.Relocated]} relocated, "
-                + $"busiest spot {m_Counters[Counter.WorstOccupancy]}; "
-                + $"{m_Gated.Count} park(s) over their limit, busiest park {m_BusiestPark}.";
+                + $"busiest spot {m_Counters[Counter.WorstOccupancy]}.";
         }
 
-        /// <summary>The type handles both jobs need, so the chunk setup is written once.</summary>
+        /// <summary>
+        /// The read-only type handles both jobs need, so the chunk setup is written once. Nothing
+        /// here is writable: reading a chunk through a writable handle marks it changed, and the
+        /// walk reads every resident creature in the city.
+        /// </summary>
         private struct Handles
         {
-            public ComponentTypeHandle<Game.Creatures.Resident> m_Resident;
-            public ComponentTypeHandle<HumanCurrentLane> m_Lane;
-            public ComponentTypeHandle<PathOwner> m_Path;
-            public ComponentTypeHandle<Target> m_Target;
-            public ComponentTypeHandle<Divert> m_Divert;
-            public ComponentTypeHandle<GroupMember> m_Group;
+            [ReadOnly] public EntityTypeHandle m_Entity;
+            [ReadOnly] public ComponentTypeHandle<Game.Creatures.Resident> m_Resident;
+            [ReadOnly] public ComponentTypeHandle<HumanCurrentLane> m_Lane;
+            [ReadOnly] public ComponentTypeHandle<PathOwner> m_Path;
+            [ReadOnly] public ComponentTypeHandle<Target> m_Target;
+            [ReadOnly] public ComponentTypeHandle<Divert> m_Divert;
+            [ReadOnly] public ComponentTypeHandle<GroupMember> m_Group;
 
             public Crowd Read(in ArchetypeChunk chunk) => new Crowd
             {
+                m_Entities = chunk.GetNativeArray(m_Entity),
                 m_Residents = chunk.GetNativeArray(ref m_Resident),
                 m_Lanes = chunk.GetNativeArray(ref m_Lane),
                 m_Paths = chunk.Has(ref m_Path) ? chunk.GetNativeArray(ref m_Path) : default,
@@ -582,6 +466,7 @@ namespace TourismOverhaul.Systems
         /// </summary>
         private struct Crowd
         {
+            public NativeArray<Entity> m_Entities;
             public NativeArray<Game.Creatures.Resident> m_Residents;
             public NativeArray<HumanCurrentLane> m_Lanes;
             public NativeArray<PathOwner> m_Paths;
@@ -635,14 +520,13 @@ namespace TourismOverhaul.Systems
             }
         }
 
-        /// <summary>Tallies settled visitors per spot and per destination building.</summary>
+        /// <summary>Tallies settled visitors per spot.</summary>
         [BurstCompile]
         private struct CountJob : IJobChunk
         {
-            public Handles m_Handles;
+            [ReadOnly] public Handles m_Handles;
             [ReadOnly] public EntityStorageInfoLookup m_Entities;
             public NativeHashMap<Entity, int> m_Occupancy;
-            public NativeHashMap<Entity, int> m_ParkOccupancy;
 
             public void Execute(in ArchetypeChunk chunk, int index, bool useMask, in v128 mask)
             {
@@ -655,32 +539,30 @@ namespace TourismOverhaul.Systems
                         continue;
                     }
 
-                    Tally(ref m_Occupancy, crowd.m_Lanes[i].m_Lane);
-
-                    if (crowd.m_Targets.IsCreated)
-                    {
-                        Tally(ref m_ParkOccupancy, crowd.m_Targets[i].m_Target);
-                    }
+                    Entity spot = crowd.m_Lanes[i].m_Lane;
+                    m_Occupancy.TryGetValue(spot, out int running);
+                    m_Occupancy[spot] = running + 1;
                 }
-            }
-
-            private static void Tally(ref NativeHashMap<Entity, int> map, Entity key)
-            {
-                map.TryGetValue(key, out int running);
-                map[key] = running + 1;
             }
         }
 
-        /// <summary>Re-rolls visitors off over-full lawns, and lets settled visitors drift.</summary>
+        /// <summary>
+        /// Re-rolls visitors off over-full lawns, and lets settled visitors drift. Reads through the
+        /// shared read-only handles and writes only the creatures it moves, through lookups, so
+        /// only their chunks are marked changed.
+        /// </summary>
         [BurstCompile]
         private struct ApplyJob : IJobChunk
         {
-            public Handles m_Handles;
+            [ReadOnly] public Handles m_Handles;
             [ReadOnly] public EntityStorageInfoLookup m_Entities;
             [ReadOnly] public ComponentLookup<Curve> m_CurveData;
             [ReadOnly] public NativeHashMap<Entity, int> m_Occupancy;
             [ReadOnly] public BufferLookup<Game.Buildings.RideVisitors> m_RideVisitors;
             [ReadOnly] public ComponentLookup<Game.Buildings.PropertyRenter> m_PropertyRenters;
+
+            public ComponentLookup<Game.Creatures.Resident> m_ResidentData;
+            public ComponentLookup<PathOwner> m_PathOwnerData;
 
             public NativeArray<int> m_Counters;
 
@@ -785,16 +667,18 @@ namespace TourismOverhaul.Systems
                     return;
                 }
 
+                Entity creature = crowd.m_Entities[i];
+
                 Game.Creatures.Resident resident = crowd.m_Residents[i];
                 resident.m_Flags &= ~(ResidentFlags.IgnoreBenches | ResidentFlags.IgnoreAreas
                     | ResidentFlags.CannotIgnore);
-                crowd.m_Residents[i] = resident;
+                m_ResidentData[creature] = resident;
 
                 // The native re-path verbatim (ReachTarget:2241-2242).
                 PathOwner path = crowd.m_Paths[i];
                 path.m_State &= ~PathFlags.Failed;
                 path.m_State |= PathFlags.Obsolete;
-                crowd.m_Paths[i] = path;
+                m_PathOwnerData[creature] = path;
 
                 m_Counters[Counter.Relocated]++;
             }

@@ -61,8 +61,11 @@ namespace TourismOverhaul
             // Fix A: rewrite the tourist outside-connection split to match what the city has.
             updateSystem.UpdateAt<TouristRoutingSystem>(SystemUpdatePhase.GameSimulation);
 
-            // Fix B: top up arrivals toward a population-scaled target.
-            updateSystem.UpdateAt<TouristDemandSystem>(SystemUpdatePhase.GameSimulation);
+            // Fix B: top up arrivals toward a population-scaled target. Also writes the real tourist
+            // count into the game's Tourism data (fix D), so it runs after TourismSystem, which
+            // resets that count to the game's undercount every 32768 frames.
+            updateSystem.UpdateAfter<TouristDemandSystem, Game.Simulation.TourismSystem>(
+                SystemUpdatePhase.GameSimulation);
 
             // Fix E: size tourist wallets against hotel prices, and get hotels built sooner.
             updateSystem.UpdateAt<TouristEconomySystem>(SystemUpdatePhase.GameSimulation);
@@ -83,9 +86,6 @@ namespace TourismOverhaul
 
             // Fix C: give hotel guests a real, finite length of stay.
             updateSystem.UpdateAt<TouristStaySystem>(SystemUpdatePhase.GameSimulation);
-
-            // Fix D: report the numbers the simulation actually produces.
-            updateSystem.UpdateAt<TourismReportingSystem>(SystemUpdatePhase.GameSimulation);
 
             // Hotel room capacity multiplier. Replaces LodgingProviderSystem when enabled.
             updateSystem.UpdateAt<HotelCapacitySystem>(SystemUpdatePhase.GameSimulation);
@@ -120,17 +120,19 @@ namespace TourismOverhaul
                 Game.Serialization.PreSerialize<CruiseVoyageSystem>,
                 Game.Serialization.SerializerSystem>(SystemUpdatePhase.Serialize);
 
-            // Publishes our tourism figures to the UI layer for the frontend module.
+            // Publishes our tourism figures to the UI layer for the frontend module. UIUpdate-phase
+            // systems run every frame whatever GetUpdateInterval says (UpdateSystem.Update(phase)
+            // has no interval check), so both UI systems throttle themselves with UIUpdateState.
             updateSystem.UpdateAt<TourismPanelUISystem>(SystemUpdatePhase.UIUpdate);
 
             // Sailing time for a selected docked cruise ship. The managed half only — the panel row
             // waits on the module path being pinned from the frontend's discovery log.
             updateSystem.UpdateAt<CruiseDepartureUISystem>(SystemUpdatePhase.UIUpdate);
 
-            // The tourist demand bar. Separate from the panel system because that one runs at
-            // interval 512 — around eight seconds of real play — and a demand bar that steps every
-            // eight seconds does not read as a demand bar. This one takes the default UI interval,
-            // as CityInfoUISystem does for the native six.
+            // The tourist demand bar. Separate from the panel system because that one refreshes every
+            // 512 frames — around eight seconds of real play — and a demand bar that steps every
+            // eight seconds does not read as a demand bar. This one refreshes every 256, as
+            // CityInfoUISystem does for the native six.
             updateSystem.UpdateAt<TouristDemandUISystem>(SystemUpdatePhase.UIUpdate);
 
 
@@ -159,15 +161,17 @@ namespace TourismOverhaul
             updateSystem.UpdateAt<VisitorCapacitySystem>(SystemUpdatePhase.GameSimulation);
 
             // Eases cities over-built by the inflated shop capacity of 2.0.1 and earlier back to real
-            // capacity over ten in-game days. Started by LeisurePricingSystem's load check.
+            // capacity over ten in-game days. No longer starts on its own; it only finishes a
+            // recovery already in progress in a save.
             updateSystem.UpdateAt<ShopRecoverySystem>(SystemUpdatePhase.GameSimulation);
 
             // Watches tourist wallets and attributes what leaves them to a category.
             updateSystem.UpdateAt<TouristSpendingLedgerSystem>(SystemUpdatePhase.GameSimulation);
 
-            // Damps a crowded attraction's appeal so visitors spread out. Ordered after the game's
-            // AttractionSystem, which rewrites every attractiveness value every 256 frames — damping
-            // written before it would be overwritten before any tourist saw it.
+            // Damps a crowded attraction's appeal so visitors spread out, by the game's own visitor
+            // count, capacity and occupancy curve, and applies the historic building bonus. Ordered
+            // after the game's AttractionSystem, which rewrites every attractiveness value every 256
+            // frames — anything written before it would be overwritten before any tourist saw it.
             updateSystem.UpdateAfter<AttractionCrowdingSystem, Game.Simulation.AttractionSystem>(
                 SystemUpdatePhase.GameSimulation);
 
@@ -180,8 +184,9 @@ namespace TourismOverhaul
             // it a busy park reads 0 visitors.
             updateSystem.UpdateAt<VisitorRegistrationSystem>(SystemUpdatePhase.GameSimulation);
 
-            // Makes old town buildings attractive in their own right, so a historic district draws
-            // visitors without needing a landmark dropped into it.
+            // Gives historic buildings an attractiveness entry, so a historic district draws visitors
+            // without needing a landmark dropped into it. The value itself is applied by
+            // AttractionCrowdingSystem after the game recomputes it.
             updateSystem.UpdateAt<HistoricAttractivenessSystem>(SystemUpdatePhase.GameSimulation);
 
             // Gives visitors a shopping need, so they choose shops over parks. Must run in the
@@ -191,8 +196,7 @@ namespace TourismOverhaul
             // Opt-in daily breakdown for when tourist numbers misbehave.
             updateSystem.UpdateAt<TourismDiagnosticsSystem>(SystemUpdatePhase.GameSimulation);
 
-            // Optional view feature: mark tourists, then draw a coloured ring for each.
-            updateSystem.UpdateAt<TouristHighlightSystem>(SystemUpdatePhase.GameSimulation);
+            // Optional view feature: a coloured ring for each tourist, found and drawn in one job.
             updateSystem.UpdateBefore<TouristMarkerRenderSystem, Game.Rendering.OverlayRenderSystem>(
                 SystemUpdatePhase.Rendering);
 
