@@ -56,7 +56,10 @@ namespace TourismOverhaul
         [SettingsUISection(SectionMain, GroupDemand)]
         public int HistoricBuildingAttractiveness { get; set; } = 3;
 
-        /// <summary>Crowded attractions become less appealing, so visitors spread out.</summary>
+        /// <summary>
+        /// Crowded attractions become less appealing, and a full one takes no more sightseers, so
+        /// visitors spread out. See AttractionCrowdingSystem and AttractionCapacitySystem.
+        /// </summary>
         [SettingsUISection(SectionMain, GroupDemand)]
         public bool EnableAttractionCrowding { get; set; } = true;
 
@@ -289,6 +292,22 @@ namespace TourismOverhaul
         /// <summary>Writes a periodic tourism breakdown to the mod log.</summary>
         [SettingsUISection(SectionMain, GroupReporting)]
         public bool DiagnosticLogging { get; set; } = false;
+
+        /// <summary>
+        /// Puts every setting back to its default, after asking. Write-only, so it is a button and
+        /// is never written to the settings file.
+        /// </summary>
+        [SettingsUIButton]
+        [SettingsUIConfirmation]
+        [SettingsUISection(SectionMain, GroupReporting)]
+        public bool ResetSettings
+        {
+            set
+            {
+                SetDefaults();
+                ApplyAndSave();
+            }
+        }
 
         // ================================================================ hidden
         //

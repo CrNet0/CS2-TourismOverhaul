@@ -215,7 +215,10 @@ namespace TourismOverhaul
             nameof(TourismOverhaulSetting.SpreadParkVisitors),
             "AttractionCrowdTolerance", // retired 2.3.0; kept so later entries keep their positions
             "MaxParkVisitorsPerCell", // retired 2.3.0; kept so later entries keep their positions
-            nameof(TourismOverhaulSetting.VisitorCapacityMultiplier)
+            nameof(TourismOverhaulSetting.VisitorCapacityMultiplier),
+
+            // Translated everywhere, so each array fills the four above with empty strings.
+            nameof(TourismOverhaulSetting.ResetSettings)
         };
 
         private static readonly Dictionary<string, string[]> Labels =
@@ -247,7 +250,8 @@ namespace TourismOverhaul
                 "sind, und fällt auf null, sobald für jeden ein Zimmer bereitsteht. Weisen Sie " +
                 "Hotel- und Motelzonen aus, solange sie hoch ist."
 ,
-                "Freizeitkosten", "Landgang der Kreuzfahrt", "Kreuzfahrtpassagiere"
+                "Freizeitkosten", "Landgang der Kreuzfahrt", "Kreuzfahrtpassagiere",
+                "", "", "", "", "Alle Einstellungen zurücksetzen"
             },
             ["es-ES"] = new[]
             {
@@ -276,7 +280,8 @@ namespace TourismOverhaul
                 "cero cuando hay una habitación libre para todo el que quiera una. Designa zonas " +
                 "de hoteles y moteles mientras sea alta."
 ,
-                "Coste del ocio", "Escala del crucero", "Pasajeros del crucero"
+                "Coste del ocio", "Escala del crucero", "Pasajeros del crucero",
+                "", "", "", "", "Restablecer todos los ajustes"
             },
             ["fr-FR"] = new[]
             {
@@ -305,7 +310,8 @@ namespace TourismOverhaul
                 "hôtels se remplissent, et tombe à zéro dès qu'une chambre attend chaque " +
                 "personne qui en veut une. Zonez des hôtels et des motels tant qu'elle est élevée."
 ,
-                "Coût des loisirs", "Escale de croisière", "Passagers de la croisière"
+                "Coût des loisirs", "Escale de croisière", "Passagers de la croisière",
+                "", "", "", "", "Réinitialiser tous les paramètres"
             },
             ["it-IT"] = new[]
             {
@@ -334,7 +340,8 @@ namespace TourismOverhaul
                 "scende a zero quando c'è una camera libera per chiunque ne voglia una. Designa " +
                 "zone per hotel e motel finché è alta."
 ,
-                "Costo dello svago", "Sosta della crociera", "Passeggeri della crociera"
+                "Costo dello svago", "Sosta della crociera", "Passeggeri della crociera",
+                "", "", "", "", "Ripristina tutte le impostazioni"
             },
             ["ja-JP"] = new[]
             {
@@ -355,7 +362,8 @@ namespace TourismOverhaul
                 "またホテルが埋まるほど上昇し、希望者全員に空室が行き渡ると0になります。" +
                 "需要が高いうちにホテル・モーテル地区を指定しましょう。"
 ,
-                "レジャーの費用", "クルーズ船の停泊時間", "クルーズ船の乗客数"
+                "レジャーの費用", "クルーズ船の停泊時間", "クルーズ船の乗客数",
+                "", "", "", "", "すべての設定をリセット"
             },
             ["ko-KR"] = new[]
             {
@@ -376,7 +384,8 @@ namespace TourismOverhaul
                 "호텔이 찰수록 올라가며, 원하는 모든 사람에게 객실이 돌아가면 0이 됩니다. " +
                 "수요가 높을 때 호텔과 모텔 구역을 지정하세요."
 ,
-                "여가 비용", "크루즈 정박 시간", "크루즈 승객 수"
+                "여가 비용", "크루즈 정박 시간", "크루즈 승객 수",
+                "", "", "", "", "모든 설정 초기화"
             },
             ["pl-PL"] = new[]
             {
@@ -405,7 +414,8 @@ namespace TourismOverhaul
                 "zera, gdy dla każdego chętnego czeka pokój. Wyznaczaj strefy hoteli i moteli, " +
                 "póki jest wysoki."
 ,
-                "Koszt rozrywki", "Postój wycieczkowca", "Pasażerowie wycieczkowca"
+                "Koszt rozrywki", "Postój wycieczkowca", "Pasażerowie wycieczkowca",
+                "", "", "", "", "Przywróć wszystkie ustawienia domyślne"
             },
             ["pt-BR"] = new[]
             {
@@ -434,7 +444,8 @@ namespace TourismOverhaul
                 "esperando por todos que queiram um. Zoneie hotéis e motéis enquanto ela estiver " +
                 "alta."
 ,
-                "Custo de lazer", "Escala do cruzeiro", "Passageiros do cruzeiro"
+                "Custo de lazer", "Escala do cruzeiro", "Passageiros do cruzeiro",
+                "", "", "", "", "Redefinir todas as configurações"
             },
             ["ru-RU"] = new[]
             {
@@ -464,7 +475,8 @@ namespace TourismOverhaul
                 "когда номер найдётся для каждого желающего. Отводите зоны под отели и мотели, " +
                 "пока он высок."
 ,
-                "Стоимость досуга", "Стоянка круизного лайнера", "Пассажиры круизного лайнера"
+                "Стоимость досуга", "Стоянка круизного лайнера", "Пассажиры круизного лайнера",
+                "", "", "", "", "Сбросить все настройки"
             },
             ["zh-HANS"] = new[]
             {
@@ -483,7 +495,8 @@ namespace TourismOverhaul
                 "旅游需求是指想来但无处住宿的游客数量。城市吸引力越高、酒店越满，需求就越高；" +
                 "当每位想住宿的游客都有房间时，需求降为零。需求高时请规划酒店和汽车旅馆区。"
 ,
-                "休闲消费", "邮轮靠港时间", "邮轮乘客数"
+                "休闲消费", "邮轮靠港时间", "邮轮乘客数",
+                "", "", "", "", "重置所有设置"
             },
             ["zh-HANT"] = new[]
             {
@@ -501,7 +514,8 @@ namespace TourismOverhaul
                 "旅遊需求", "住宿供給不足", "吸引力", "客房閒置", "已在城中的遊客", "進城通道",
                 "旅遊需求是指想來但無處住宿的遊客數量。城市吸引力越高、飯店越滿，需求就越高；" +
                 "當每位想住宿的遊客都有房間時，需求降為零。需求高時請規劃飯店與汽車旅館區。",
-                "休閒消費", "郵輪靠港時間", "郵輪乘客數"
+                "休閒消費", "郵輪靠港時間", "郵輪乘客數",
+                "", "", "", "", "重設所有設定"
             }
         };
     }
