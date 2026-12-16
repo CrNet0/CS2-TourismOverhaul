@@ -7,6 +7,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [2.3.1] — 2026-12-16
+
+### Fixed
+
+- Parks and attractions no longer fill far past their visitor capacity with sightseeing tourists.
+  The game's sightseeing search has no capacity at all, and the mod only made a full place less
+  appealing, so one close to the hotels kept filling while others stood empty. A full place is now
+  refused, and the visitors are sent to another attraction with room.
+- Sightseers no longer get held at one park. The game's search could answer with the park they were
+  already standing in, which left their whole group searching again from there instead of sleeping,
+  shopping or moving on.
+- Tourists without a hotel no longer keep going back to the same full attraction.
+
+### Added
+
+- **Reset all settings** button, at the bottom of the settings page.
+
+### Changed
+
+- **Crowded places lose their appeal** now also controls the limit. Turned off, sightseers may fill
+  a place past its capacity again.
+
 ## [2.3.0] — 2026-12-13
 
 A review of the whole mod against game 1.7's own systems: fixes, less duplicated work, and less

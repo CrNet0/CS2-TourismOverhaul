@@ -106,6 +106,15 @@ factor in a Burst job ordered after the game's `AttractionSystem`, which rewrite
 256 frames. The same job applies the historic-building bonus, which would otherwise be overwritten. The 1.7 attraction search still has no capacity term of its
 own, so this route remains the mod's.
 
+Damping alone cannot close a place, because the search weighs appeal against travel.
+`AttractionCapacitySystem` runs just before `TripNeededSystem`, at its interval, and checks each
+answered `VisitAttractions` search. An attraction with room has places held for the party. A full one
+is refused and the party's `CoordinatedMeeting` is given another attraction with room, at odds of
+appeal and nearness, or ended when there is none. The same check moves on a party whose search
+answered with the building it is already in: `TripNeededSystem` drops that trip without giving the
+meeting a target, so the household searched again from the same park. The count covers visitors
+present and on the way.
+
 Deciding who is standing in a park is a lane fact (`CreatureLaneFlags.Hangaround | EndReached`):
 `ResidentFlags.Arrived` is never set for group members, and `Divert` is removed on arrival.
 

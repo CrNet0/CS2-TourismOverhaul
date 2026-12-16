@@ -1205,3 +1205,24 @@ reading. The build caught only one of the breaks. Two of the others compiled and
 - Unchanged and safe: `TouristSpawnSystem`, `LodgingProviderSystem`, `HotelReserveJob`,
   `CommercialDemandSystem`, `ResidentAISystem.TryEnterVehicle`/`ReturnHome`/`ReachTarget`.
   `TouristFindTargetSystem` only gained `PathMethod.Pedestrian`; its zero origin radius remains.
+
+## A sightseeing search can answer with the park the tourist is already in
+
+Reported after Park Adventures: some parks with thousands of visitors (a 1x6 canopy park with 6,000),
+others with none. Found by reading the 1.7 code, not measured in a running city. The same code is in
+1.6.
+
+- `SetupAttractionJob` (`CitizenPathfindSetup.cs:890`) has no capacity term, no hard cap, and does not
+  leave out the building the searcher is in. That one costs no travel, so it is often the answer.
+- `TripNeededSystem.cs:1015-1029` sees `CurrentBuilding == PathInformation.m_Destination`, gives the
+  tourist the purpose in place, drops the trip and `continue`s. The line that would copy the answer
+  into `CoordinatedMeeting.m_Target` is at :1359, never reached.
+- `CitizenBehaviorSystem.AttendMeeting` (:588-682) returns true for every attendee of a meeting that is
+  not `Done`, so none of them sleeps, shops or takes other leisure. The meeting is still `Waiting` with
+  no target, so the first attendee searches again, from the same park.
+- Lowering attractiveness cannot fix it: appeal is weighed against travel, and travel here is zero.
+- A meeting target the mod sets itself is not known to be reachable, unlike a search's answer. A failed
+  path has `m_Destination == Null`, and the meeting has to be ended then or it waits in `Traveling`.
+
+`AttractionCapacitySystem` logs what it refused with diagnostic logging on. If parks still overfill, a
+low "refused a full place" count means the visitors come by another route.

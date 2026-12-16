@@ -336,9 +336,8 @@ namespace TourismOverhaul
                     "across your city instead of all piling into the same few places.\n\n" +
                     "The base game never notices how full somewhere already is, so the single most " +
                     "attractive park stays the first choice however packed it becomes.\n\n" +
-                    "How quickly a place fills up depends on its size: a small square is crowded " +
-                    "after a handful of visitors, while a large attraction absorbs many more before " +
-                    "anyone looks elsewhere."
+                    "Once a place is full, sightseers are sent to another attraction that has " +
+                    "room. \"Attraction and park visitor capacity\" sets how many it can hold."
                 },
                 {
                     m_Setting.GetOptionLabelLocaleID(nameof(TourismOverhaulSetting.VisitorCapacityMultiplier)),
@@ -704,6 +703,20 @@ namespace TourismOverhaul
                     "Writes a daily tourism breakdown to TourismOverhaul.log — arrivals, empty " +
                     "households, free rooms, and why tourists are leaving. Useful when tourist " +
                     "numbers are not behaving as expected."
+                },
+                {
+                    m_Setting.GetOptionLabelLocaleID(nameof(TourismOverhaulSetting.ResetSettings)),
+                    "Reset all settings"
+                },
+                {
+                    m_Setting.GetOptionDescLocaleID(nameof(TourismOverhaulSetting.ResetSettings)),
+                    "Puts every Tourism Overhaul setting back to its default.\n\n" +
+                    "Your city is not changed, and tourists already in it finish their stay. For " +
+                    "fewer tourists than the default, lower \"Tourists per 1000 citizens\"."
+                },
+                {
+                    m_Setting.GetOptionWarningLocaleID(nameof(TourismOverhaulSetting.ResetSettings)),
+                    "Reset every Tourism Overhaul setting to its default?"
                 },
 
                 // ---- display

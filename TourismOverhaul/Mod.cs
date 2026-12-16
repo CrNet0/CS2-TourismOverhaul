@@ -175,6 +175,12 @@ namespace TourismOverhaul
             updateSystem.UpdateAfter<AttractionCrowdingSystem, Game.Simulation.AttractionSystem>(
                 SystemUpdatePhase.GameSimulation);
 
+            // Refuses sightseeing trips to a full attraction, or to the one the visitors are already
+            // in, and sends them to another. Ordered before TripNeededSystem, at its interval, so it
+            // sees each search's answer before the game acts on it.
+            updateSystem.UpdateBefore<AttractionCapacitySystem, Game.Simulation.TripNeededSystem>(
+                SystemUpdatePhase.GameSimulation);
+
             // Keeps park visitors circulating instead of freezing on the first spot they reach,
             // which is what turns a busy park into one static pile beside the entrance.
             updateSystem.UpdateAt<ParkVisitorSpreadSystem>(SystemUpdatePhase.GameSimulation);

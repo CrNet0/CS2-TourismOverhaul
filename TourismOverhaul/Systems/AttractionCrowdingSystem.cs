@@ -42,10 +42,14 @@ namespace TourismOverhaul.Systems
     /// has no native count or capacity. For those the lot-area formula of earlier versions stays
     /// as a fallback, over the sightseers VisitorRegistrationSystem tallies standing there:
     ///
-    ///     factor = 1 / (1 + visitors / (lot cells x kVisitorsPerLotCell x kCrowdTolerance))
+    ///     factor = 1 / (1 + visitors / lot capacity)             (AttractionOccupancy)
     ///
     /// Up to 2.2.1 the counts came from ParkVisitorSpreadSystem's creature walk and a full park was
     /// "closed" at a lot-area limit; both were a second and third capacity model for the same thing.
+    ///
+    /// Damping only changes what a visitor prefers. It cannot close a place: the search weighs appeal
+    /// against travel, so a packed park beside the hotels still wins. AttractionCapacitySystem is
+    /// what turns visitors away once a place is full.
     ///
     /// HOW IT IS APPLIED
     ///
@@ -69,18 +73,6 @@ namespace TourismOverhaul.Systems
     /// </summary>
     public partial class AttractionCrowdingSystem : GameSystemBase
     {
-        /// <summary>
-        /// Fallback only. Visitors a single lot cell can absorb before the place feels busy. A 2x2
-        /// square holds 4x this, a 10x10 attraction 25x as many.
-        /// </summary>
-        private const int kVisitorsPerLotCell = 4;
-
-        /// <summary>
-        /// Fallback only. The multiplier the retired AttractionCrowdTolerance setting applied to
-        /// the lot-area capacity, fixed at that setting's default.
-        /// </summary>
-        private const int kCrowdTolerance = 2;
-
         /// <summary>Floor, and the value at the hard cap: still beats an ordinary building.</summary>
         private const float kMinimumFactor = 0.1f;
 
@@ -272,25 +264,9 @@ namespace TourismOverhaul.Systems
             {
                 m_EntityType = GetEntityTypeHandle(),
                 m_PrefabType = GetComponentTypeHandle<PrefabRef>(isReadOnly: true),
-                m_Visits = new VisitLocationContext
-                {
-                    m_LocationVisitors = GetBufferLookup<LocationVisitor>(isReadOnly: true),
-                    m_RideVisitors = GetBufferLookup<RideVisitors>(isReadOnly: true),
-                    m_InstalledUpgrades = GetBufferLookup<InstalledUpgrade>(isReadOnly: true),
-                    m_PropertyRenters = GetComponentLookup<PropertyRenter>(isReadOnly: true),
-                    m_PrefabRefs = GetComponentLookup<PrefabRef>(isReadOnly: true),
-                    m_VisitLocationDatas = GetComponentLookup<VisitLocationData>(isReadOnly: true),
-                    m_AmusementRideDatas = GetComponentLookup<AmusementRideData>(isReadOnly: true),
-                    m_VisitLocationPerCellDatas = GetComponentLookup<VisitLocationPerCellData>(isReadOnly: true),
-                    m_BuildingPrefabDatas = GetComponentLookup<BuildingData>(isReadOnly: true),
-                    m_BuildingPropertyDatas = GetComponentLookup<BuildingPropertyData>(isReadOnly: true),
-                    m_MixedBuildingCompanyRentPercentage = mixedRent
-                },
-                m_Renters = GetBufferLookup<Renter>(isReadOnly: true),
-                m_LeisureProviders = GetComponentLookup<Game.Buildings.LeisureProvider>(isReadOnly: true),
+                m_Occupancy = AttractionOccupancy.Create(this, sightseers, mixedRent),
                 m_LeisureConfig = m_LeisureConfigQuery.GetSingleton<LeisureConfigData>(),
                 m_HardCap = hardCap,
-                m_Sightseers = sightseers,
                 m_Factors = m_Factors,
                 m_Stats = m_Stats
             }, m_AllAttractionsQuery, JobHandle.CombineDependencies(Dependency, registered));
@@ -331,10 +307,7 @@ namespace TourismOverhaul.Systems
         {
             [ReadOnly] public EntityTypeHandle m_EntityType;
             [ReadOnly] public ComponentTypeHandle<PrefabRef> m_PrefabType;
-            public VisitLocationContext m_Visits;
-            [ReadOnly] public BufferLookup<Renter> m_Renters;
-            [ReadOnly] public ComponentLookup<Game.Buildings.LeisureProvider> m_LeisureProviders;
-            [ReadOnly] public NativeHashMap<Entity, int> m_Sightseers;
+            public AttractionOccupancy m_Occupancy;
             public LeisureConfigData m_LeisureConfig;
             public float m_HardCap;
 
@@ -350,8 +323,9 @@ namespace TourismOverhaul.Systems
 
                 for (int i = 0; i < entities.Length; i++)
                 {
-                    if (!TryGetFactor(entities[i], prefabs[i].m_Prefab, out float factor, out bool atCap)
-                        || factor >= 0.999f)
+                    float factor = GetFactor(entities[i], prefabs[i].m_Prefab, out bool atCap);
+
+                    if (factor >= 0.999f)
                     {
                         continue;
                     }
@@ -363,63 +337,24 @@ namespace TourismOverhaul.Systems
                 }
             }
 
-            private bool TryGetFactor(Entity building, Entity prefab, out float factor, out bool atCap)
+            private float GetFactor(Entity building, Entity prefab, out bool atCap)
             {
-                factor = 1f;
                 atCap = false;
 
-                // The visit location's own count and capacity. A commercial building's capacity
-                // belongs to the leisure company renting it, as in the leisure search.
-                Entity provider = building;
-                Entity providerPrefab = prefab;
-                if (LeisureUtils.TryGetRenterLeisureProvider(building, ref m_Renters, ref m_LeisureProviders,
-                        ref m_Visits.m_PrefabRefs, out Entity renter, out Entity renterPrefab))
+                if (!m_Occupancy.Read(building, prefab, out int visitors, out int capacity))
                 {
-                    provider = renter;
-                    providerPrefab = renterPrefab;
+                    return math.max(kMinimumFactor, 1f / (1f + (float)visitors / capacity));
                 }
 
-                if (LeisureUtils.TryGetProviderVisitors(provider, providerPrefab, ref m_Visits,
-                        out int visitors, out int capacity))
+                float occupancy = visitors / (float)capacity;
+
+                if (occupancy >= m_HardCap)
                 {
-                    float occupancy = visitors / (float)capacity;
-
-                    if (occupancy >= m_HardCap)
-                    {
-                        factor = kMinimumFactor;
-                        atCap = true;
-                    }
-                    else
-                    {
-                        factor = math.max(kMinimumFactor, LeisureUtils.GetOccupancyValue(in m_LeisureConfig, occupancy));
-                    }
-
-                    return true;
+                    atCap = true;
+                    return kMinimumFactor;
                 }
 
-                // Fallback: a list with no capacity, or no list at all and the sightseers
-                // VisitorRegistrationSystem counted standing there.
-                if (m_Visits.m_LocationVisitors.TryGetBuffer(building, out DynamicBuffer<LocationVisitor> listed))
-                {
-                    visitors = LeisureUtils.CountPresent(building, listed, ref m_Visits.m_RideVisitors);
-                }
-                else if (!m_Sightseers.TryGetValue(building, out visitors))
-                {
-                    return false;
-                }
-
-                if (visitors <= 0)
-                {
-                    return false;
-                }
-
-                int2 lot = m_Visits.m_BuildingPrefabDatas.TryGetComponent(prefab, out BuildingData data)
-                    ? data.m_LotSize
-                    : new int2(1, 1);
-                int lotCapacity = math.max(1, lot.x * lot.y) * kVisitorsPerLotCell * kCrowdTolerance;
-
-                factor = math.max(kMinimumFactor, 1f / (1f + (float)visitors / lotCapacity));
-                return true;
+                return math.max(kMinimumFactor, LeisureUtils.GetOccupancyValue(in m_LeisureConfig, occupancy));
             }
         }
 

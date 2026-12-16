@@ -112,6 +112,7 @@ namespace TourismOverhaul.Systems
         private EndFrameBarrier m_EndFrameBarrier;
         private PathfindSetupSystem m_PathfindSetupSystem;
         private AddMeetingSystem m_AddMeetingSystem;
+        private AttractionCapacitySystem m_AttractionCapacity;
         private TouristFindTargetSystem m_NativeSystem;
 
         /// <summary>The outside connections, where each lets arrivals in; see ArrivalConnectionCache.</summary>
@@ -216,6 +217,7 @@ namespace TourismOverhaul.Systems
             m_EndFrameBarrier = World.GetOrCreateSystemManaged<EndFrameBarrier>();
             m_PathfindSetupSystem = World.GetOrCreateSystemManaged<PathfindSetupSystem>();
             m_AddMeetingSystem = World.GetOrCreateSystemManaged<AddMeetingSystem>();
+            m_AttractionCapacity = World.GetOrCreateSystemManaged<AttractionCapacitySystem>();
             m_NativeSystem = World.GetOrCreateSystemManaged<TouristFindTargetSystem>();
             m_Connections = World.GetOrCreateSystemManaged<ArrivalConnectionCache>();
 
@@ -376,6 +378,10 @@ namespace TourismOverhaul.Systems
             NativeQueue<AddMeetingSystem.AddMeeting> meetings =
                 m_AddMeetingSystem.GetMeetingQueue(out JobHandle meetingDeps);
 
+            m_AttractionCapacity.GetAttractions(
+                out NativeList<AttractionCapacitySystem.Attraction> attractions,
+                out NativeHashMap<Entity, int> attractionIndex, out JobHandle attractionsCounted);
+
             JobHandle job = new SearchJob
             {
                 m_Seekers = seekers,
@@ -386,6 +392,8 @@ namespace TourismOverhaul.Systems
                 m_Buildings = m_Buildings,
                 m_Transforms = m_Transforms,
                 m_Meetings = meetings,
+                m_Attractions = attractions,
+                m_AttractionIndex = attractionIndex,
                 m_PathInformation = m_PathInformation,
                 m_HouseholdCitizens = m_HouseholdCitizens,
                 m_CurrentBuildings = m_CurrentBuildings,
@@ -400,7 +408,7 @@ namespace TourismOverhaul.Systems
                 m_CommandBuffer = m_EndFrameBarrier.CreateCommandBuffer(),
                 m_PathfindQueue = m_PathfindSetupSystem.GetQueue(this, 64),
             }.Schedule(JobHandle.CombineDependencies(
-                JobHandle.CombineDependencies(Dependency, listed),
+                JobHandle.CombineDependencies(Dependency, listed, attractionsCounted),
                 JobHandle.CombineDependencies(hotelsListed, meetingDeps)));
 
             seekers.Dispose(job);
@@ -409,6 +417,7 @@ namespace TourismOverhaul.Systems
             entryPositions.Dispose(job);
             m_PathfindSetupSystem.AddQueueWriter(job);
             m_AddMeetingSystem.AddWriter(job);
+            m_AttractionCapacity.AddReader(job);
             m_EndFrameBarrier.AddJobHandleForProducer(job);
             m_LastJob = job;
             Dependency = job;
@@ -642,6 +651,10 @@ namespace TourismOverhaul.Systems
 
             /// <summary>AddMeetingSystem's queue, for a destination that is not a hotel.</summary>
             public NativeQueue<AddMeetingSystem.AddMeeting> m_Meetings;
+
+            /// <summary>AttractionCapacitySystem's counts, and where each attraction is in them.</summary>
+            [ReadOnly] public NativeList<AttractionCapacitySystem.Attraction> m_Attractions;
+            [ReadOnly] public NativeHashMap<Entity, int> m_AttractionIndex;
             [ReadOnly] public ComponentLookup<PathInformation> m_PathInformation;
             [ReadOnly] public BufferLookup<HouseholdCitizen> m_HouseholdCitizens;
             [ReadOnly] public ComponentLookup<CurrentBuilding> m_CurrentBuildings;
@@ -908,6 +921,11 @@ namespace TourismOverhaul.Systems
             ///     at the nearest-hotel booking.
             ///   - A destination that is not a hotel queues the attraction meeting the native job
             ///     queues (:132-139), AddMeeting with LeisureType.Attractions.
+            ///
+            /// AddMeetingSystem takes the household's Target as the meeting's, for as long as the
+            /// household has no hotel, so every later sightseeing trip goes to the same place too.
+            /// A full one is left out of Target: the meeting then searches for itself, and
+            /// AttractionCapacitySystem finds it somewhere with room.
             /// </summary>
             /// <param name="hadPath">
             /// Whether the household carries a PathInformation from a search. A booking made
@@ -933,6 +951,12 @@ namespace TourismOverhaul.Systems
                         m_Household = household,
                         m_Type = LeisureType.Attractions
                     });
+
+                    if (m_AttractionIndex.TryGetValue(destination, out int slot)
+                        && !m_Attractions[slot].HasRoom(1))
+                    {
+                        destination = Entity.Null;
+                    }
                 }
 
                 if (hadPath)
