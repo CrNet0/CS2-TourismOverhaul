@@ -332,6 +332,12 @@ namespace TourismOverhaul.Systems
         // a handful of ships, so this is cheap even at sixteen.
         public override int GetUpdateInterval(SystemUpdatePhase phase) => 16;
 
+        // Explicit, because UpdateSystem.Refresh hands every interval-16 system without an offset a
+        // computed one, and one more of them moves the vanilla systems' slots. Vanilla keeps some of
+        // those apart: HouseholdPetSpawnSystem and TripNeededSystem crash the game when they share an
+        // EndFrameBarrier (Noel-leoN/MapExt2#10).
+        public override int GetUpdateOffset(SystemUpdatePhase phase) => 0;
+
         protected override void OnCreate()
         {
             base.OnCreate();

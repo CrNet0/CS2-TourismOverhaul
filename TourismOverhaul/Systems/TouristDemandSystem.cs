@@ -8,6 +8,7 @@ using Game.Companies;
 using Game.Prefabs;
 using Game.Simulation;
 using Game.Tools;
+using System.Collections.Generic;
 using Unity.Burst;
 using Unity.Burst.Intrinsics;
 using Unity.Collections;
@@ -129,6 +130,15 @@ namespace TourismOverhaul.Systems
         private ClimateSystem m_ClimateSystem;
         private EndFrameBarrier m_EndFrameBarrier;
         private TouristSpawnSystem m_NativeSpawnSystem;
+
+        /// <summary>
+        /// Realistic Trips disables TouristSpawnSystem and runs this copy of it instead. Found by
+        /// name, so that the mod is not a dependency.
+        /// </summary>
+        private const string kRealisticTripsSpawner = "Time2Work.Systems.Time2WorkTouristSpawnSystem";
+
+        /// <summary>The spawners this system turned off, and only those: what to turn back on.</summary>
+        private readonly List<ComponentSystemBase> m_StoodDownSpawners = new List<ComponentSystemBase>();
         private HotelWelcomeSystem m_WelcomeSystem;
 
         private bool m_NativeSpawnerDisabled;
@@ -526,7 +536,20 @@ namespace TourismOverhaul.Systems
                 return;
             }
 
-            m_NativeSpawnSystem.Enabled = false;
+            foreach (ComponentSystemBase system in World.Systems)
+            {
+                if (system.Enabled
+                    && (system == m_NativeSpawnSystem || system.GetType().FullName == kRealisticTripsSpawner))
+                {
+                    m_StoodDownSpawners.Add(system);
+                }
+            }
+
+            foreach (ComponentSystemBase system in m_StoodDownSpawners)
+            {
+                system.Enabled = false;
+            }
+
             m_NativeSpawnerDisabled = true;
             Mod.Log.Info("Native TouristSpawnSystem disabled; arrivals handled by TourismOverhaul.");
         }
@@ -538,7 +561,12 @@ namespace TourismOverhaul.Systems
                 return;
             }
 
-            m_NativeSpawnSystem.Enabled = true;
+            foreach (ComponentSystemBase system in m_StoodDownSpawners)
+            {
+                system.Enabled = true;
+            }
+
+            m_StoodDownSpawners.Clear();
             m_NativeSpawnerDisabled = false;
             Mod.Log.Info("Native TouristSpawnSystem restored.");
         }
